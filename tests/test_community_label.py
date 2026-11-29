@@ -21,6 +21,7 @@ GYM = "NVIDIA-NeMo/Gym"
 GYM_ID = 1044554840
 AUTOMODEL = "NVIDIA-NeMo/Automodel"
 AUTOMODEL_ID = 987976055
+OWNER_ID = 213689629
 LABEL = "community-request"
 ORGS = ("NVIDIA-NeMo", "NVIDIA")
 LOGIN = "issue-author"
@@ -86,7 +87,11 @@ def issue_event(repository, repository_id, author=LOGIN):
     url = f"https://api.github.com/repos/{repository}"
     return {
         "action": "created",
-        "repository": {"full_name": repository, "id": repository_id},
+        "repository": {
+            "full_name": repository,
+            "id": repository_id,
+            "owner": {"id": OWNER_ID},
+        },
         "issue": {
             "url": f"{url}/issues/42",
             "repository_url": url,
@@ -112,6 +117,7 @@ class GitHub:
         """Set up an existing issue whose author has no known affiliation."""
         self.repository = repository
         self.repository_id = repository_id
+        self.owner_id = OWNER_ID
         self.event = issue_event(repository, repository_id, author)
         self.item = deepcopy(self.event["issue"])
         self.item_path = f"/repositories/{repository_id}/issues/42"
@@ -147,6 +153,7 @@ class GitHub:
             self.event,
             self.repository,
             self.repository_id,
+            self.owner_id,
             self.repo_request,
             self.load_roster,
         )
@@ -158,6 +165,7 @@ class GitHub:
             self.event,
             self.repository,
             self.repository_id,
+            self.owner_id,
             self.repo_request,
             decision,
         )
@@ -181,6 +189,58 @@ def test_comment_reconciles_original_author(repository, repository_id):
     ]
     assert ("HEAD", f"{github.collaborators_path}?per_page=1") in github.repo_calls
     github.load_roster.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "source", ["runner owner", "event owner", "namespace", "repository ID"]
+)
+def test_mismatched_repository_identity_blocks_reads_and_writes(source):
+    """Require an NVIDIA-NeMo caller and matching event owner, name and repository ID."""
+    github = GitHub()
+    if source == "runner owner":
+        github.owner_id += 1
+        github.event["repository"]["owner"]["id"] = github.owner_id
+    elif source == "event owner":
+        github.event["repository"]["owner"]["id"] += 1
+    elif source == "namespace":
+        github.repository = "external/RL"
+        github.event["repository"]["full_name"] = github.repository
+    else:
+        github.event["repository"]["id"] += 1
+    with pytest.raises(ValueError, match="repository identity"):
+        github.run()
+    assert not github.repo_calls and not github.writes
+    github.load_roster.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "repository, repository_id",
+    [
+        ("NVIDIA-NeMo/RL", 949546994),
+        ("NVIDIA-NeMo/Megatron-Bridge", 987975841),
+        (GYM, AUTOMODEL_ID),
+        (AUTOMODEL, GYM_ID),
+    ],
+)
+def test_unenrolled_repo_is_denied(repository, repository_id):
+    """Matching GitHub event and runner coordinates cannot enroll a new name or ID."""
+    github = GitHub(repository, repository_id)
+    with pytest.raises(ValueError, match="repository identity"):
+        github.run()
+    assert not github.repo_calls and not github.writes
+    github.load_roster.assert_not_called()
+
+
+@pytest.mark.parametrize("new_repository", ["NVIDIA-NeMo/Gym-renamed", "other-org/Gym"])
+def test_writer_rejects_renamed_or_transferred_item(new_repository):
+    """The canonical item GET must still report the original full repository name."""
+    github = GitHub()
+    decision = github.classify()
+    github.item["repository_url"] = f"https://api.github.com/repos/{new_repository}"
+    github.item["url"] = f"{github.item['repository_url']}/issues/42"
+    with pytest.raises(ValueError, match="coordinates differ"):
+        github.publish(decision)
+    assert not github.writes
 
 
 @pytest.mark.parametrize(
@@ -214,9 +274,9 @@ def test_other_issue_never_receives_write(which):
 def test_comment_must_belong_to_event_issue(repository, number):
     """A comment for another repository or issue cannot authorize even an item read."""
     github = GitHub()
-    github.event["comment"]["issue_url"] = (
-        f"https://api.github.com/repos/{repository}/issues/{number}"
-    )
+    github.event["comment"][
+        "issue_url"
+    ] = f"https://api.github.com/repos/{repository}/issues/{number}"
     with pytest.raises((ValueError, RuntimeError)):
         github.run()
     assert not github.repo_calls and not github.writes
@@ -241,6 +301,31 @@ def test_ineligible_events_skip_github(event_name, action, is_pr):
         github.event["issue"]["pull_request"] = {
             "url": "https://api.github.com/example"
         }
+    github.run(event_name)
+    assert not github.repo_calls and not github.writes
+    github.load_roster.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "repository, repository_id", [(GYM, GYM_ID), (AUTOMODEL, AUTOMODEL_ID)]
+)
+@pytest.mark.parametrize("event_name", ["pull_request", "pull_request_target"])
+@pytest.mark.parametrize("action", ["opened", "reopened"])
+def test_opening_or_reopening_a_fork_pr_never_triggers_triage(
+    repository, repository_id, event_name, action
+):
+    """Existing callers process PR comments, while direct PR activity is a no-op."""
+    github = GitHub(repository, repository_id)
+    github.event = {
+        "action": action,
+        "repository": github.event["repository"],
+        "number": 42,
+        "pull_request": {
+            "number": 42,
+            "base": {"repo": github.event["repository"]},
+            "head": {"repo": {"full_name": "external/fork"}},
+        },
+    }
     github.run(event_name)
     assert not github.repo_calls and not github.writes
     github.load_roster.assert_not_called()
@@ -443,6 +528,7 @@ def test_classifier_entry_point_uses_pinned_private_roster(
         "GITHUB_EVENT_PATH": str(event_file),
         "GITHUB_REPOSITORY": GYM,
         "GITHUB_REPOSITORY_ID": str(GYM_ID),
+        "GITHUB_REPOSITORY_OWNER_ID": str(OWNER_ID),
         "GITHUB_OUTPUT": str(output_file),
         "REPO_TOKEN": "repository-token",
         "SSO_TOKEN": "private-roster-token",

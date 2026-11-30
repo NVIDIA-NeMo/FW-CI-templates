@@ -87,6 +87,13 @@ def test_guardwords_checkout_credentials():
         catalog["token"]
         == "${{ steps.auth.outputs.method == 'ssh' && github.token || steps.guardwords-token.outputs.token }}"
     )
+    assert {options["path"] for options in checkouts} == {
+        "pr-data",
+        "guardwords-checker",
+        ".guardwords",
+    }
+    assert STEPS[-1]["working-directory"] == "pr-data"
+    assert '"$GITHUB_WORKSPACE/guardwords-checker/' in STEPS[-1]["run"]
     assert all(options["persist-credentials"] == "false" for options in checkouts)
     assert all(
         "ssh-key" not in options and "token" not in options
@@ -135,6 +142,7 @@ def test_scanner_reads_only_the_expected_description(tmp_path, number, digest, s
         ["bash", "-eo", "pipefail", "-c", step["run"]],
         env={
             "PATH": f"{tmp_path}:{os.defpath}",
+            "GITHUB_WORKSPACE": str(tmp_path),
             "BODY": body,
             "SCANNED": str(scanned),
             "PR_NUMBER": str(number),

@@ -84,6 +84,9 @@ on:
         default: ""
         type: string
     secrets:
+      PR_AUTOMATION_SIGNING_KEY:
+        description: Pass the environment-only signing key by name when protected-pr-app is enabled.
+        required: false
       BOT_KEY:
         description: "Private key for the App identified by app-id."
         required: false

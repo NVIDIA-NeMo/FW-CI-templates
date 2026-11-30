@@ -168,6 +168,12 @@ def test_signing_job_only_uses_the_environment_key_in_protected_mode(
         workflow["on"]["workflow_call"]["inputs"]["protected-pr-app"]["default"]
         == "false"
     )
+    assert (
+        workflow["on"]["workflow_call"]["secrets"]["PR_AUTOMATION_SIGNING_KEY"][
+            "required"
+        ]
+        == "false"
+    )
     jobs = workflow["jobs"]
     job = jobs[job_id]
     assert (

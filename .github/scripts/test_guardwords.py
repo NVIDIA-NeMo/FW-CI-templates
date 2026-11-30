@@ -711,7 +711,7 @@ class GuardwordsDescriptionTests(unittest.TestCase):
         self.assertNotIn("PR_DESCRIPTION", step["env"])
         self.assertNotIn("inputs.pr-description", step["run"])
         self.assertEqual(workflow["permissions"]["pull-requests"], "read")
-        checker = self.repository / "guardwords-checker" / ".github" / "scripts"
+        checker = self.root / "guardwords-checker" / ".github" / "scripts"
         checker.mkdir(parents=True)
         for name in ["check_guardwords.py", "fetch_pr_description.py"]:
             (checker / name).write_bytes((scripts / name).read_bytes())
@@ -750,9 +750,11 @@ class GuardwordsDescriptionTests(unittest.TestCase):
                 "GH_TOKEN": "synthetic-token",
                 "PR_NUMBER": "42",
                 "PR_REPOSITORY": "example/repo",
+                "EXPECTED_DESCRIPTION_SHA256": "",
                 "BASE_SHA": self.base,
                 "HEAD_SHA": self.base,
                 "TEST_API_RESPONSE": str(api_response),
+                "GITHUB_WORKSPACE": str(self.root),
                 "TMPDIR": str(self.root),
             }
         )

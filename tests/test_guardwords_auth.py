@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Verify catalog credential selection in the reusable Guardwords workflow."""
 
+import hashlib
+import os
 import subprocess
 from pathlib import Path
 
@@ -91,3 +93,61 @@ def test_guardwords_checkout_credentials():
         for options in checkouts
         if options is not catalog
     )
+
+
+@pytest.mark.parametrize(
+    ("number", "digest", "scans"),
+    [
+        (0, "", True),
+        (0, "empty", False),
+        (7, "", True),
+        (7, "correct", True),
+        (7, "different", False),
+    ],
+)
+def test_scanner_reads_only_the_expected_description(tmp_path, number, digest, scans):
+    """The actual workflow step hashes the same temporary file that the scanner consumes."""
+    step = STEPS[-1]
+    assert (
+        step["env"]["EXPECTED_DESCRIPTION_SHA256"] == "${{ inputs.description-sha256 }}"
+    )
+    body = "Reviewed café\n"
+    hashes = {
+        name: hashlib.sha256(data.encode()).hexdigest()
+        for name, data in {
+            "empty": "",
+            "correct": body,
+            "different": "previous",
+        }.items()
+    }
+    runner = tmp_path / "python3"
+    runner.write_text(
+        "#!/bin/sh\n"
+        'for input do last="$input"; done\n'
+        'case "$2" in\n'
+        '  */fetch_pr_description.py) printf "%s" "$BODY" > "$last" ;;\n'
+        '  */check_guardwords.py) cp "$last" "$SCANNED" ;;\n'
+        "  *) exit 1 ;;\nesac\n"
+    )
+    runner.chmod(0o755)
+    scanned = tmp_path / "scanned"
+    result = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", step["run"]],
+        env={
+            "PATH": f"{tmp_path}:{os.defpath}",
+            "BODY": body,
+            "SCANNED": str(scanned),
+            "PR_NUMBER": str(number),
+            "PR_REPOSITORY": "test/repo",
+            "HEAD_SHA": "a" * 40,
+            "BASE_SHA": "b" * 40,
+            "GUARDWORDS_FILE": "catalog",
+            "EXPECTED_DESCRIPTION_SHA256": hashes.get(digest, ""),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (result.returncode == 0) == scans and scanned.exists() == scans
+    if scans:
+        assert scanned.read_text() == (body if number else "")

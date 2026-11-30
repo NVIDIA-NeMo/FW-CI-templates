@@ -750,6 +750,7 @@ class GuardwordsDescriptionTests(unittest.TestCase):
                 "GH_TOKEN": "synthetic-token",
                 "PR_NUMBER": "42",
                 "PR_REPOSITORY": "example/repo",
+                "EXPECTED_DESCRIPTION_SHA256": "",
                 "BASE_SHA": self.base,
                 "HEAD_SHA": self.base,
                 "TEST_API_RESPONSE": str(api_response),

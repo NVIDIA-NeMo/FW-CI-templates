@@ -36,6 +36,10 @@ on:
         required: false
         default: 0
         type: number
+      description-sha256:
+        description: Expected SHA-256 of the UTF-8 PR description for a caller that publishes a result on another ref.
+        type: string
+        required: false
     secrets:
       GUARDWORDS_DEPLOY_KEY:
         description: Read-only SSH deploy key for NVIDIA-NeMo/Guardwords. Takes precedence over App credentials.
@@ -118,6 +122,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ inputs.pr-number }}
           PR_REPOSITORY: ${{ github.repository }}
+          EXPECTED_DESCRIPTION_SHA256: ${{ inputs.description-sha256 }}
           BASE_SHA: ${{ inputs.base-sha }}
           HEAD_SHA: ${{ inputs.head-sha }}
         run: |
@@ -125,5 +130,12 @@ jobs:
           trap 'rm -f "$description_file"' EXIT
           if [ "$PR_NUMBER" != "0" ]; then
             python3 -I guardwords-checker/.github/scripts/fetch_pr_description.py --repository "$PR_REPOSITORY" --number "$PR_NUMBER" --head "$HEAD_SHA" --output "$description_file"
+          fi
+          if [ -n "$EXPECTED_DESCRIPTION_SHA256" ]; then
+            digest=$(sha256sum < "$description_file" | cut -d' ' -f1)
+            if [ "$PR_NUMBER" = "0" ] || [ "$digest" != "$EXPECTED_DESCRIPTION_SHA256" ]; then
+              echo "::error::The PR description does not match the expected scan input."
+              exit 1
+            fi
           fi
           python3 -I guardwords-checker/.github/scripts/check_guardwords.py --patterns "$GUARDWORDS_FILE" --base "$BASE_SHA" --head "$HEAD_SHA" --pr-description-file "$description_file"

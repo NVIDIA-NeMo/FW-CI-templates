@@ -178,11 +178,21 @@ def github_members(owner: str) -> list[str]:
     return [name] if "/" not in name else team_members(name)
 
 
-@functools.cache
 def team_members(team: str) -> list[str]:
-    """Read one GitHub team once per process, however many owner sets name it."""
+    """Read one GitHub team once per process, however many owner sets name it; failures are remembered too."""
+    outcome = _team_lookup(team)
+    if isinstance(outcome, Exception):
+        raise outcome
+    return outcome
+
+
+@functools.cache
+def _team_lookup(team: str) -> list[str] | Exception:
     organization, slug = team.split("/", 1)
-    users = api("gh", f"orgs/{organization}/teams/{slug}/members?per_page=100", paginate=True)
+    try:
+        users = api("gh", f"orgs/{organization}/teams/{slug}/members?per_page=100", paginate=True)
+    except RuntimeError as error:
+        return error
     return sorted(user["login"] for user in users)
 
 

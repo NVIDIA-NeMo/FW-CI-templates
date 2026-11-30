@@ -16,6 +16,7 @@ from gitlab_review_pools import (
     REQUIRED_PREFIX,
     RULE_PREFIX,
     Side,
+    _team_lookup,
     api,
     apply_changes,
     approval_inheritance_problems,
@@ -29,7 +30,6 @@ from gitlab_review_pools import (
     resolve_identities,
     resolve_pools,
     resolve_sides,
-    team_members,
     voided_required_rules,
 )
 
@@ -579,7 +579,7 @@ class RequiredCodeOwnerPoolTests(unittest.TestCase):
     """Mirror GitHub's required code-owner review as one-approval GitLab rules."""
 
     def setUp(self) -> None:
-        team_members.cache_clear()
+        _team_lookup.cache_clear()
 
     MR = {
         "sha": "a",
@@ -1443,6 +1443,12 @@ class RequiredCodeOwnerPoolTests(unittest.TestCase):
         with patch("gitlab_review_pools.api", return_value=[{"login": "Ann"}]) as request:
             self.assertEqual(github_members("@Org/Bio"), github_members("@org/bio"))
         self.assertEqual(request.call_count, 1, "mixed-case mentions share one cached lookup")
+        self.assertEqual(suggested_owners("# suggest: /a/ @Org/Docs", ["a/x.py"]), ["@org/docs"])
+        with patch("gitlab_review_pools.api", side_effect=RuntimeError("gh GET teams timed out")) as request:
+            for _ in range(3):
+                with self.assertRaisesRegex(RuntimeError, "timed out"):
+                    github_members("@org/slow")
+        self.assertEqual(request.call_count, 1, "a failed lookup is not retried for every owner set")
 
     def test_malformed_user_details_on_the_email_path_are_an_identity_problem(self):
         roster = {"ann": {"nvidia_email": "ann@nvidia.com"}}

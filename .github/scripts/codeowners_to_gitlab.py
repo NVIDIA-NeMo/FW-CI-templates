@@ -55,7 +55,7 @@ def gitlab_patterns(pattern: str) -> list[str]:
     - a pattern that may name a directory without a trailing ``/`` (``/src``,
       ``/.github``, ``/benchmarks/larp*``) owns the directory's contents on GitHub
       but not on GitLab, so a ``pattern/`` companion line is added. A last segment
-      with an extension and no wildcard (``/uv.lock``, ``*.py``) is a file;
+      with an extension (``/uv.lock``, ``*.py``) is a file;
     - a trailing ``/**`` recurses on GitHub but matches one level on GitLab, so
       it is rewritten to the directory form.
     """
@@ -68,7 +68,7 @@ def gitlab_patterns(pattern: str) -> list[str]:
     if pattern.endswith("/**"):
         return [pattern[:-2]]
     last = pattern.rsplit("/", 1)[-1]
-    file_like = "." in last[1:] and "*" not in last
+    file_like = "." in last[1:]  # an extension means a file (`/uv.lock`, `*.py`); `larp*`, `.github` may be directories
     return [pattern] if file_like else [pattern, pattern + "/"]
 
 

@@ -591,6 +591,8 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.codeowners_fallback and not args.require_codeowners:
         parser.error("--codeowners-fallback requires --require-codeowners")
+    if args.codeowners_fallback is not None and not args.codeowners_fallback.startswith("@"):
+        parser.error("--codeowners-fallback must name a GitHub team or user as @org/team or @user")
     return args
 
 

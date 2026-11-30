@@ -1020,6 +1020,7 @@ class RequiredCodeOwnerPoolTests(unittest.TestCase):
             ("/src/foo\\**/ @org/sec", ["src/foo*/a.py", "src/foo*bar/a.py"], sec),
             ("/src/foo\\**/ @org/sec", ["src/foobar/a.py"], []),
             ("/src/sec**/**/ @org/sec", ["src/secret/d/a.py"], sec),
+            ("* @org/a\n/src/sec**/**/ @org/sec", ["src/secret/a.py"], [["@org/a"]]),
             ("* @org/sec\n/src/[ab].py", ["src/a.py"], sec),
             ("/src/[ab].py @org/sec", ["src/[ab].py"], sec),
         ]
@@ -1485,6 +1486,31 @@ class RequiredCodeOwnerPoolTests(unittest.TestCase):
             ),
         ):
             self.assertEqual(resolve_identities({"ann"}, "example.test"), ({}, ["ann: 'username'"]))
+
+    def test_repeated_degraded_run_is_idempotent_and_still_fails(self):
+        """Steady state while identities stay broken: no rule writes, fallback_applied, non-zero exit."""
+        existing = {1: {"id": 1, "name": REQUIRED_PREFIX + "fallback @org/maint", "approvals_required": 1}}
+        existing[1].update(rule_type="regular", users=[{"id": 12}], groups=[])
+        plan, writes, failure = self.run_main(
+            {"ann": "ann", "mia": "mia"},
+            [self.member(10, "ann"), self.member(12, "mia")],
+            "--codeowners-fallback",
+            "@org/maint",
+            "--apply",
+            rules=existing,
+        )
+        self.assertTrue(plan["fallback_applied"])
+        self.assertEqual(plan["changes"], [])
+        self.assertEqual([w for w in writes if "reviewer_ids" not in (w[2] or {})], [], "no rule writes")
+        self.assertEqual(list(self.rules), [1])
+        self.assertIn("fell back", failure)
+
+    def test_empty_or_malformed_fallback_is_rejected(self):
+        for value in ("", "org/maint"):
+            argv = ["script", "--gitlab-host", "h", "--project", "1", "--mr", "2", "--target-branch", "b"]
+            argv += ["--github-repository", "o/r", "--require-codeowners", "--codeowners-fallback", value]
+            with self.subTest(value=value), patch("sys.argv", argv), patch("sys.stderr"), self.assertRaises(SystemExit):
+                parse_args()
 
     def test_fallback_requires_the_enforcement_flag(self):
         argv = ["script", "--gitlab-host", "h", "--project", "1", "--mr", "2", "--target-branch", "b"]

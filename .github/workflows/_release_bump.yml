@@ -70,7 +70,7 @@ on:
       merge-protected-bump:
         type: boolean
         default: false
-        description: Apply the generated bump to the protected default or rX.Y.Z branch before returning. Requires a release environment and admin-only dispatch.
+        description: Apply the generated bump to the protected default branch or a branch protected by release-branch-pattern before returning. Requires a release environment and admin-only dispatch.
       library-name:
         type: string
         required: true
@@ -216,10 +216,6 @@ jobs:
         run: |
           if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" || ! "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::Dispatch production releases from the default branch with a full commit SHA."
-            exit 1
-          fi
-          if [[ "$AUTO_MERGE_BUMP" == true && "$BUMP_BRANCH" != "$DEFAULT_BRANCH" && ! "$BUMP_BRANCH" =~ ^r[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Select the protected default branch or a protected rX.Y.Z branch for the automatic bump."
             exit 1
           fi
           branch=$(gh api graphql -f query="$BRANCH_QUERY" -f owner="$GITHUB_REPOSITORY_OWNER" \
@@ -426,6 +422,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.release-token.outputs.token || steps.app-token.outputs.token }}
           INPUT_BRANCH: ${{ inputs.version-bump-branch }}
+          USE_VERIFIED_TARGET: ${{ inputs.merge-protected-bump }}
         run: |
           # Consumers that fall back to `github.ref_name` get a PR-derived ref
           # that is not the branch a real release would target:
@@ -433,7 +430,7 @@ jobs:
           #   - `pull-request/<pr-num>` on `push` triggers via the copy-pr-bot mirror.
           # In all those cases, fall back to the repo's default branch.
           BRANCH="$INPUT_BRANCH"
-          if [[ "$BRANCH" =~ ^[0-9]+/(merge|head)$ ]] || [[ "$BRANCH" =~ ^pull-request/[0-9]+$ ]]; then
+          if [[ "$USE_VERIFIED_TARGET" != true && ( "$BRANCH" =~ ^[0-9]+/(merge|head)$ || "$BRANCH" =~ ^pull-request/[0-9]+$ ) ]]; then
             BRANCH=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.default_branch')
             echo "::warning::version-bump-branch resolved to PR-derived ref '$INPUT_BRANCH'; falling back to default branch '$BRANCH'."
           fi

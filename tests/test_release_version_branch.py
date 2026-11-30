@@ -199,6 +199,10 @@ printf '%s\\n' 'https://example.invalid/pull/17'
         """Publish the original bump commit to a release branch."""
         self.assert_fast_forward(RELEASE_BRANCH)
 
+    def test_gym_v_branch_fast_forward(self):
+        """Publish to the protected v-prefixed branch used by Gym."""
+        self.assert_fast_forward("v0.2.0")
+
     def assert_create_refused(self):
         """Verify a failed commit check stops before creating a remote topic or PR."""
         self.step("Create and push deployment branch", succeeds=False)

@@ -119,7 +119,9 @@ gh() {
         for target, changes, status, event_ref, accepted in (
             ("r1.2.3", {}, "ahead", "main", True),
             ("r1.2.3", {}, "identical", "main", True),
-            ("maintenance", {}, "identical", "main", True),
+            ("v0.2.0", {}, "identical", "main", True),
+            ("maintenance/stable", {"pattern": "maintenance/*"}, "ahead", "main", True),
+            ("maintenance/stable", {"pattern": "other/*"}, "ahead", "main", False),
             (
                 "main",
                 {"pattern": "main", "restrictsPushes": False},
@@ -153,7 +155,9 @@ gh() {
                     GITHUB_REPOSITORY_OWNER="org",
                     BRANCH_QUERY=step["env"]["BRANCH_QUERY"],
                     RELEASE_SHA="a" * 40,
-                    RELEASE_PATTERN=pattern,
+                    RELEASE_PATTERN="maintenance/*"
+                    if target == "maintenance/stable"
+                    else pattern,
                     BUMP_BRANCH=target,
                     COMPARE_REPLY=status,
                     TIP=tip,
@@ -161,17 +165,13 @@ gh() {
                         {"branchProtectionRule": rule | changes, "target": {"oid": tip}}
                     ),
                 )
-                for automatic in ("false", "true"):
-                    run = subprocess.run(
-                        ["bash", "-euo", "pipefail", "-c", mocks + step["run"]],
-                        env=env | {"AUTO_MERGE_BUMP": automatic},
-                        check=False,
-                        capture_output=True,
-                    )
-                    expected = accepted and (
-                        automatic == "false" or target != "maintenance"
-                    )
-                    self.assertEqual(run.returncode == 0, expected, run.stderr)
+                run = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", mocks + step["run"]],
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                )
+                self.assertEqual(run.returncode == 0, accepted, run.stderr)
 
     def test_automatic_bump_requires_protected_configuration(self):
         """Require the protected environment and existing admin authorization when opted in."""
@@ -195,6 +195,39 @@ gh() {
                         expression(first["if"], context),
                         opt_in and not (environment and admins),
                     )
+
+    def test_automatic_bump_retains_the_verified_target(self):
+        """A verified custom target must not be substituted before the remote update."""
+        resolver = next(
+            step
+            for step in self.bump["steps"]
+            if step.get("name") == "Resolve version-bump-branch"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "github-env"
+            for opt_in, expected in (("true", "pull-request/17"), ("false", "main")):
+                output.write_text("")
+                subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        "gh() { echo main; }\n" + resolver["run"],
+                    ],
+                    check=True,
+                    capture_output=True,
+                    env=os.environ
+                    | {
+                        "INPUT_BRANCH": "pull-request/17",
+                        "USE_VERIFIED_TARGET": opt_in,
+                        "GITHUB_ENV": str(output),
+                        "GITHUB_REPOSITORY": "example/release",
+                    },
+                )
+                self.assertEqual(
+                    output.read_text().strip(), "VERSION_BUMP_BRANCH=" + expected
+                )
 
     def test_bump_uses_the_selected_review_and_cleanup_policy(self):
         """Preserve the legacy and review-only defaults and keep both rehearsal modes inert."""

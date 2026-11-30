@@ -66,6 +66,9 @@ class ToGlobTests(unittest.TestCase):
     def test_anchored_star_stays_at_the_root_like_other_dir_star_forms(self):
         self.assertEqual(to_glob("/*"), ["*"])
 
+    def test_bare_slash_is_the_repository_root(self):
+        self.assertEqual(to_glob("/"), ["**"])
+
     def test_parentheses_and_pipes_are_quoted_unless_already_escaped(self):
         self.assertEqual(to_glob("/src/(a|b)/"), ["src/\\(a\\|b\\)/**"])
         self.assertEqual(to_glob("/src/\\(a\\)/"), ["src/\\(a\\)/**"])

@@ -143,8 +143,12 @@ permission to create or update MR approval rules. Likewise keep "Prevent
 approvals by users who add commits" off: GitLab treats a rule with no eligible
 approvers as satisfied, so that setting can void a required pool whose members
 all pushed to the branch (GitHub lets committing code owners approve). The
-adapter fails the run when a required rule reports no eligible approvers. See
-"Consumer setup" below for how a failed run surfaces and what it does not block.
+adapter fails the run when a required rule reports no eligible approvers.
+Approvals are per user per MR, not per rule: an approval given before a rule
+existed satisfies that rule once it is created, exactly as a stale review does
+on GitHub. Match the GitHub side: if the repository dismisses stale reviews on
+push, enable "Remove all approvals when commits are added to the source branch".
+See "Consumer setup" below for how a failed run surfaces and what it does not block.
 
 Requirements: Python 3.12+, Node.js 20+, npm, and authenticated `gh` and `glab`.
 The GitHub identity needs repository-content and team-membership read access;

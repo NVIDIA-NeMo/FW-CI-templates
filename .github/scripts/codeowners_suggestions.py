@@ -77,6 +77,8 @@ def to_glob(pattern: str) -> list[str]:
     if p == "*" and not dir_only:
         # "*" owns everything; "/*" owns root-level entries only, like "docs/*".
         return ["*"] if anchored else ["**"]
+    if not p:
+        return ["**"]  # a bare "/" names the repository root, so everything under it
 
     if dir_only:
         # Trailing "**" components name any directory ("**/", "/src/**/"), so they must

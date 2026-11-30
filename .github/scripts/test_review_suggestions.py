@@ -19,7 +19,6 @@ from gitlab_review_pools import (
     api,
     apply_changes,
     approval_inheritance_problems,
-    assign_reviewers_if_empty,
     event_mr,
     github_members,
     main,
@@ -209,51 +208,15 @@ class GitLabReviewPoolTests(unittest.TestCase):
         self.assertEqual(problems, ["@org/team: no GitLab identity for missing"])
         self.assertEqual(warnings, [])
 
-    def test_empty_mr_gets_distinct_pool_reviewers_without_author(self):
-        """Assign the union of eligible pools and verify the persisted reviewers."""
-        mr = {"sha": "a", "target_branch": "internal", "state": "opened", "author": {"id": 1}, "reviewers": []}
-        pools = [{"user_ids": [1, 2, 3]}, {"user_ids": [2, 4]}]
-        actual = dict(mr, reviewers=[{"id": 2}, {"id": 3}, {"id": 4}])
-        with patch("gitlab_review_pools.api", side_effect=[mr, actual, actual]) as request:
-            result = assign_reviewers_if_empty("example.test", "projects/1/merge_requests/2", mr, pools)
-        self.assertEqual(result, {"assigned_reviewer_ids": [2, 3, 4]})
-        self.assertEqual(request.call_args_list[1].kwargs, {"method": "PUT", "body": {"reviewer_ids": [2, 3, 4]}})
-
-    def test_existing_reviewer_prevents_assignment(self):
-        """Do not add reviewers when the MR already has any reviewer."""
-        with patch("gitlab_review_pools.api") as request:
-            result = assign_reviewers_if_empty("example.test", "mr", {"reviewers": [{"id": 9}]}, [{"user_ids": [2]}])
-        request.assert_not_called()
-        self.assertIn("skipped", result)
-
-    def test_reviewer_added_during_resolution_prevents_assignment(self):
-        """A fresh read preserves a manual assignment made after the snapshot."""
-        mr = {"sha": "a", "target_branch": "internal", "state": "opened", "author": {"id": 1}, "reviewers": []}
-        current = dict(mr, reviewers=[{"id": 9}])
-        with patch("gitlab_review_pools.api", return_value=current) as request:
-            result = assign_reviewers_if_empty("example.test", "mr", mr, [{"user_ids": [2]}])
-        self.assertEqual(request.call_count, 1)
-        self.assertIn("skipped", result)
-
-    def test_stale_head_prevents_reviewer_assignment(self):
-        """Never assign reviewers from a stale diff."""
-        mr = {"sha": "a", "target_branch": "internal", "state": "opened", "author": {"id": 1}, "reviewers": []}
-        with (
-            patch("gitlab_review_pools.api", return_value=dict(mr, sha="b")) as request,
-            self.assertRaisesRegex(RuntimeError, "MR changed"),
-        ):
-            assign_reviewers_if_empty("example.test", "mr", mr, [{"user_ids": [2]}])
-        self.assertEqual(request.call_count, 1)
-
-    def test_existing_reviewers_do_not_skip_optional_pool_reconciliation(self):
-        """Pool updates still apply when reviewer assignment is skipped."""
+    def test_apply_reconciles_pools_without_writing_mr_reviewers(self):
+        """An MR with no reviewers gets its pools but no Reviewers-field write."""
         mr = {
             "sha": "a",
             "target_branch": "internal",
             "state": "opened",
             "draft": False,
             "author": {"id": 1},
-            "reviewers": [{"id": 9}],
+            "reviewers": [],
         }
         args = Namespace(
             event_file=None,
@@ -272,7 +235,9 @@ class GitLabReviewPoolTests(unittest.TestCase):
         pool = {"name": RULE_PREFIX + "@org/a", "approvals_required": 0, "user_ids": [2], "group_ids": []}
         with (
             patch("gitlab_review_pools.parse_args", return_value=args),
-            patch("gitlab_review_pools.api", side_effect=[mr, [], [], {"approval_rules_overwritten": True}, []]),
+            patch(
+                "gitlab_review_pools.api", side_effect=[mr, [], [], {"approval_rules_overwritten": True}, []]
+            ) as request,
             patch("gitlab_review_pools.mr_changed_paths", return_value=["file"]),
             patch("gitlab_review_pools.trusted_rules", return_value=("sha", "")),
             patch("gitlab_review_pools.suggested_owners", return_value=["@org/a"]),
@@ -287,6 +252,8 @@ class GitLabReviewPoolTests(unittest.TestCase):
         apply.assert_called_once_with(
             "example.test", "projects/1/merge_requests/2", mr, [{"method": "POST", "body": pool}]
         )
+        self.assertEqual(request.call_count, 5)
+        self.assertNotIn("method", [key for call in request.call_args_list for key in call.kwargs])
 
     def test_ineligible_members_warn_without_blocking_eligible_reviewers(self):
         """Missing membership, low access, and inactive accounts do not block a pool."""
@@ -871,12 +838,10 @@ class RequiredCodeOwnerPoolTests(unittest.TestCase):
             )
         self.assertIn("@org/docs: no GitLab identity for dan", plan["problems"])
         self.assertFalse(plan["fallback_applied"])
-        self.assertEqual(plan["reviewer_ids_to_assign"], [])
         self.assertEqual(
             sorted(rule["name"] for rule in self.rules.values()),
             [REQUIRED_PREFIX + "@org/arch", REQUIRED_PREFIX + "@org/bio @org/maint", RULE_PREFIX + "@org/old"],
         )
-        self.assertEqual([body for method, _, body in writes if "reviewer_ids" in body], [], "no reviewer assignment")
         self.assertIn("reconciled with problems", failure)
 
     def test_unreadable_fallback_team_is_listed_but_does_not_abort_a_healthy_run(self):
@@ -929,16 +894,19 @@ class RequiredCodeOwnerPoolTests(unittest.TestCase):
         self.assertNotIn("DELETE", [method for method, _, _ in writes])
         self.assertIn(REQUIRED_PREFIX + "@org/a", [rule["name"] for rule in self.rules.values()])
 
-    def test_reviewers_come_from_suggested_pools_only(self):
-        """Required pools gate approval; they must not page every code owner as a reviewer."""
+    def test_adapter_never_writes_the_reviewers_field(self):
+        """Reviewer assignment belongs to gym-review-router; required pools must not page code owners either."""
         identities = {"ann": "ann", "bob": "bob", "mia": "mia", "dan": "dan"}
         members = [self.member(10, "ann"), self.member(11, "bob"), self.member(12, "mia"), self.member(13, "dan")]
         with (
             patch.object(self, "RULES", self.RULES + "\n# suggest: /README.md @org/docs"),
             patch.dict(self.TEAMS, {"@org/docs": ["dan"]}),
         ):
-            plan, _, _ = self.run_main(identities, members)
-        self.assertEqual(plan["reviewer_ids_to_assign"], [13], "only the # suggest: pool member")
+            plan, writes, failure = self.run_main(identities, members, "--apply")
+        self.assertIsNone(failure)
+        self.assertNotIn("reviewer_ids_to_assign", plan)
+        self.assertEqual([body for _, _, body in writes if body and "reviewer_ids" in body], [])
+        self.assertIn(RULE_PREFIX + "@org/docs", [rule["name"] for rule in self.rules.values()])
 
     def test_inherited_required_rule_is_reported_and_blocks_writes(self):
         """An inheritance problem must appear in the printed plan, not only in the exit message."""
@@ -1389,12 +1357,10 @@ class RequiredCodeOwnerPoolTests(unittest.TestCase):
         ):
             plan, writes, failure = self.run_main(identities, members, "--apply", rules=existing)
         self.assertIn("Refusing to change rule github-review-pool: @org/docs", "".join(plan["problems"]))
-        self.assertEqual(plan["reviewer_ids_to_assign"], [])
         self.assertEqual(
             sorted(rule["name"] for rule in self.rules.values()),
             [REQUIRED_PREFIX + "@org/arch", REQUIRED_PREFIX + "@org/bio @org/maint", RULE_PREFIX + "@org/docs"],
         )
-        self.assertEqual([body for method, _, body in writes if "reviewer_ids" in body], [])
         self.assertIn("reconciled with problems", failure)
 
     def test_required_rule_edited_during_optional_write_is_not_reported_converged(self):
@@ -1541,7 +1507,6 @@ class RequiredCodeOwnerPoolTests(unittest.TestCase):
         self.assertIn("approval state unavailable: glab GET approval_state failed (exit 1)", plan["problems"])
         self.assertEqual([method for method, _, _ in writes], ["PUT", "PUT"], "required repairs only")
         self.assertEqual({rule["approvals_required"] for rule in self.rules.values()}, {1})
-        self.assertEqual(plan["reviewer_ids_to_assign"], [])
         self.assertIn("reconciled with problems", failure)
 
     def test_fallback_requires_the_enforcement_flag(self):

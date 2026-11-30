@@ -65,12 +65,9 @@ flowchart LR
 ```
 
 For suggestions, the GitLab adapter creates named MR approval rules with `approvals_required: 0`.
-These rules expose review pools without requiring approvals. If an MR has no
-reviewers, the adapter also assigns its eligible pool members as reviewers. If
-reviewers are already assigned, their list stays unchanged while the optional
-pools are still reconciled. The adapter rechecks the reviewer list immediately
-before assignment. GitLab does not expose an atomic assign-only-if-empty operation,
-so a manual assignment in the remaining read/write window can race with this update.
+These rules expose review pools without requiring approvals or assigning every
+member as an individual reviewer. The CI-Events `gym-review-router` owns GitLab
+reviewer assignment, so this adapter never writes the MR Reviewers field.
 Team membership comes from GitHub on each run;
 no mirrored GitLab groups or second path map are needed.
 
@@ -130,8 +127,8 @@ the exact pools, the adapter replaces the required pools with a single
 problems listed. The MR stays gated until the problems are fixed and a later
 run converges. Without a resolvable fallback nothing is written and the job
 fails. A problem in an advisory `# suggest:` pool never touches the required
-gate: that run skips optional reconciliation and reviewer assignment, writes the
-exact required pools, and exits non-zero. Runs without `--require-codeowners` never
+gate: that run skips optional reconciliation, writes the exact required pools,
+and exits non-zero. Runs without `--require-codeowners` never
 touch `github-codeowners:` rules. Patterns follow GitHub's CODEOWNERS syntax
 for enforced and `# suggest:` lines alike: braces, brackets and parentheses are
 literal, `*/` skips root files, and a directory pattern never matches a
@@ -166,7 +163,7 @@ python3 .github/scripts/gitlab_review_pools.py \
 
 This command only reads APIs and prints a plan with the MR head, immutable GitHub
 rules revision, proposed mutations, and mapping problems. Add `--apply` to write
-the optional pools and assign reviewers to unassigned MRs. Apply rechecks the MR head and target before each mutation
+the optional pools. Apply rechecks the MR head and target before each mutation
 and verifies convergence afterward. API failures can leave a partially applied
 set of optional pools; rerunning reconciles them. GitLab does not provide an
 atomic conditional update of MR approval rules, so concurrent pushes can require
@@ -218,9 +215,14 @@ actionlint .github/workflows/_suggest_reviewers.yml .github/workflows/pre-flight
 ## Guardwords checks
 
 The reusable `_guardwords_check.yml` workflow scans added diff lines and optionally
-fetches the PR description using its `pr-number` input. Pass the PR number from the
-same verified metadata used to validate the mirror commit. For mirror-push callers,
-expose the number from the PR metadata job:
+fetches the PR description using its `pr-number` input. For catalog access, pass
+a read-only deploy key registered on `NVIDIA-NeMo/Guardwords` as the
+`GUARDWORDS_DEPLOY_KEY` secret. Callers using GitHub App authentication can
+supply the `bot-app-id` input and `BOT_KEY` secret. The deploy key takes
+precedence when both are supplied.
+
+Pass the PR number from the same verified metadata used to validate the mirror
+commit. For mirror-push callers, expose the number from the PR metadata job:
 
 ```yaml
 outputs:
@@ -270,9 +272,9 @@ The caller supplies its own App identity: `NVIDIA/Megatron-LM` uses App `3610216
 (`nemo-automation-bot`). The shared workflow does not choose an App by owner.
 
 Each write job mints a separate token scoped to the calling repository, with
-`contents:write` and `pull_requests:write`. GitHub's label API accepts the latter
-permission, so the App does not need `issues:write`. Release-branch creation also
-requests `administration:write` for the existing protected-branch admin access.
+`contents:write`. The version-bump job also requests `pull_requests:write` for its
+PR. Release-branch creation also requests `administration:write` for the existing
+protected-branch admin access.
 Both Apps already grant these permissions. Validate branch protection before a
 release; App authentication does not change the repository's protection rules.
 

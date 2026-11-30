@@ -33,6 +33,11 @@ on:
       freeze-commit:
         type: string
         description: Commit SHA to use for cut-off
+      freeze-source-branch:
+        type: string
+        required: false
+        default: ""
+        description: Require the caller to run on this branch and the cutoff to be reachable from the triggering commit
       dry-run:
         type: boolean
         description: Dry-run code-freeze
@@ -44,7 +49,7 @@ on:
         default: false
       app-id:
         required: false
-        description: GitHub App ID used for branch pushes, labels, and version-bump PRs
+        description: GitHub App ID used for branch pushes and version-bump PRs
         type: string
         default: ""
       environment-name:
@@ -52,6 +57,11 @@ on:
         description: Job environment; empty preserves the legacy use-pat selection
         type: string
         default: ""
+      release-environment:
+        required: false
+        type: string
+        default: ""
+        description: Protected environment providing RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY for a manual freeze on freeze-source-branch
       packaging:
         required: false
         description: "Packaging tool (supported: setuptools, hatch)"
@@ -81,6 +91,8 @@ on:
         required: false
       BOT_KEY:
         required: false
+      RELEASE_APP_PRIVATE_KEY:
+        required: false
     outputs:
       release-branch:
         description: "Released version (same as its branch name)"
@@ -91,7 +103,50 @@ defaults:
     shell: bash -x -e -u -o pipefail {0}
 
 jobs:
+  resolve-freeze-commit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - name: Require a protected freeze dispatch
+        if: inputs.release-environment != '' && (github.event_name != 'workflow_dispatch' || inputs.freeze-source-branch == '')
+        run: |
+          echo "::error::Dispatch a protected freeze from its configured source branch."
+          exit 1
+      - name: Resolve freeze cutoff
+        id: resolve
+        if: inputs.freeze-source-branch != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FREEZE_SOURCE_BRANCH: ${{ inputs.freeze-source-branch }}
+          FREEZE_COMMIT: ${{ inputs.freeze-commit }}
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/$FREEZE_SOURCE_BRANCH" ]]; then
+            echo "::error::Start the code freeze from the configured source branch."
+            exit 1
+          fi
+          sha=$GITHUB_SHA
+          if [[ -n "$FREEZE_COMMIT" && "$FREEZE_COMMIT" != "$FREEZE_SOURCE_BRANCH" ]]; then
+            ref_path=$(jq -nr --arg ref "$FREEZE_COMMIT" '$ref | @uri')
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$ref_path" --jq '.sha')
+            if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::The freeze cutoff must resolve to a full commit SHA."
+              exit 1
+            fi
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...$GITHUB_SHA" --jq '.status')
+            if [[ "$status" != identical && "$status" != ahead ]]; then
+              echo "::error::The freeze cutoff must be on the configured source branch."
+              exit 1
+            fi
+          fi
+          echo "sha=$sha" | tee -a "$GITHUB_OUTPUT"
+
   create-release-branch:
+    needs: resolve-freeze-commit
+    if: inputs.freeze-source-branch == '' || needs.resolve-freeze-commit.outputs.sha != ''
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.release-branch.outputs.version }}
@@ -101,31 +156,38 @@ jobs:
       PYPROJECT_NAME: ${{ inputs.python-package }}
       RELEASE_BRANCH_PREFIX: ${{ inputs.release-branch-prefix }}
     environment:
-      name: ${{ inputs.environment-name || (inputs.use-pat && 'main' || 'public') }}
+      name: ${{ (inputs.release-environment != '' && inputs.dry-run && 'public') || inputs.release-environment || inputs.environment-name || (inputs.use-pat && 'main' || 'public') }}
       deployment: false
     steps:
       - name: Generate GitHub App token
-        if: inputs.app-id != ''
+        if: (inputs.release-environment != '' && !inputs.dry-run) || (inputs.release-environment == '' && inputs.app-id != '')
         id: app-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
-          app-id: ${{ inputs.app-id }}
-          private-key: ${{ secrets.BOT_KEY }}
+          app-id: ${{ inputs.release-environment == '' && inputs.app-id || vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets[inputs.release-environment == '' && 'BOT_KEY' || 'RELEASE_APP_PRIVATE_KEY'] }}
           permission-contents: write
-          permission-pull-requests: write
-          # Protected release-branch creation uses the installation's admin access.
-          permission-administration: write
+          permission-administration: ${{ inputs.release-environment == '' && 'write' || 'read' }}
 
       - name: Select GitHub token
         id: github-token
         shell: bash --noprofile --norc -euo pipefail {0}
         env:
+          RELEASE_ENVIRONMENT: ${{ inputs.release-environment }}
+          RELEASE_APP_ID: ${{ vars.RELEASE_APP_ID }}
+          DRY_RUN: ${{ inputs.dry-run }}
           APP_ID: ${{ inputs.app-id }}
-          BOT_KEY: ${{ secrets.BOT_KEY }}
+          BOT_KEY: ${{ inputs.release-environment == '' && secrets.BOT_KEY || '' }}
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
-          LEGACY_TOKEN: ${{ inputs.use-pat && secrets.PAT || github.token }}
+          LEGACY_TOKEN: ${{ inputs.release-environment == '' && inputs.use-pat && secrets.PAT || github.token }}
         run: |
-          if [[ -n "$APP_ID" || -n "$BOT_KEY" ]]; then
+          if [[ -n "$RELEASE_ENVIRONMENT" && "$DRY_RUN" != true ]]; then
+            if [[ ! "$RELEASE_APP_ID" =~ ^[1-9][0-9]*$ || -z "$APP_TOKEN" ]]; then
+              echo "::error::The protected environment requires a valid release App ID and installation token."
+              exit 1
+            fi
+            TOKEN="$APP_TOKEN"
+          elif [[ -z "$RELEASE_ENVIRONMENT" && ( -n "$APP_ID" || -n "$BOT_KEY" ) ]]; then
             if [[ -z "$APP_ID" || -z "$BOT_KEY" || -z "$APP_TOKEN" ]]; then
               echo "::error::App authentication requires app-id, BOT_KEY, and a minted token"
               exit 1
@@ -143,59 +205,80 @@ jobs:
           path: ${{ github.run_id }}
           fetch-depth: 0
           token: ${{ steps.github-token.outputs.token }}
-          ref: ${{ inputs.freeze-commit }}
+          ref: ${{ inputs.freeze-source-branch == '' && inputs.freeze-commit || needs.resolve-freeze-commit.outputs.sha }}
 
       - name: Get release branch ref
         id: release-branch
+        env:
+          RELEASE_ENVIRONMENT: ${{ inputs.release-environment }}
         run: |
-          cd ${{ github.run_id }}
+          cd -- "$GITHUB_RUN_ID"
 
           PACKAGE_INFO_FILE="$SRC_DIR${PYPROJECT_NAME//.//}/package_info.py"
 
-          sed -i "/^PRE_RELEASE/c\PRE_RELEASE = ''" "$PACKAGE_INFO_FILE"
-          sed -i "/^DEV/c\DEV = ''" "$PACKAGE_INFO_FILE"
+          sed -i "/^PRE_RELEASE/c\PRE_RELEASE = ''" -- "$PACKAGE_INFO_FILE"
+          sed -i "/^DEV/c\DEV = ''" -- "$PACKAGE_INFO_FILE"
 
-          pushd "$SRC_DIR${PYPROJECT_NAME//.//}"
+          cd -- "$SRC_DIR${PYPROJECT_NAME//.//}"
 
           VERSION=$(python -c "import package_info; print(f\"{package_info.MAJOR}.{package_info.MINOR}.{package_info.PATCH}\")")
           RELEASE_BRANCH="${RELEASE_BRANCH_PREFIX}r${VERSION}"
+          if [[ "$RELEASE_BRANCH" == -* ]] || ! git check-ref-format "refs/heads/$RELEASE_BRANCH"; then
+            echo "::error::The computed release branch must be a valid branch name."
+            exit 1
+          fi
           echo "version=${RELEASE_BRANCH}" | tee -a "$GITHUB_OUTPUT"
 
           git switch --force-create "${RELEASE_BRANCH}"
 
-          if [[ "$DRY_RUN" != "true" ]]; then
+          if [[ "$DRY_RUN" != "true" && -z "$RELEASE_ENVIRONMENT" ]]; then
             git push -u origin "${RELEASE_BRANCH}" --force
           fi
 
-      - name: Create cherry-pick label
-        if: ${{ inputs.dry-run != true }}
+      - name: Create protected release branch
+        if: inputs.release-environment != '' && !inputs.dry-run
+        working-directory: ${{ github.run_id }}
         env:
-          GH_TOKEN: ${{ steps.github-token.outputs.token }}
           RELEASE_BRANCH: ${{ steps.release-branch.outputs.version }}
+          CUTOFF_SHA: ${{ needs.resolve-freeze-commit.outputs.sha }}
         run: |
-          DESCRIPTION="Auto-cherrypick to release branch. Apply before merge; cherrypick happens after merge."
-          gh label create "${RELEASE_BRANCH}" \
-            --repo ${{ github.repository }} \
-            --description "${DESCRIPTION}" \
-            --color "0075ca" 2>&1 \
-          || gh label edit "${RELEASE_BRANCH}" \
-            --repo ${{ github.repository }} \
-            --description "${DESCRIPTION}" 2>&1
+          ref="refs/heads/$RELEASE_BRANCH"
+          if [[ ! "$CUTOFF_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The release branch requires a verified commit SHA."
+            exit 1
+          fi
+          if [[ "$ref" == "$GITHUB_REF" ]] || ! git check-ref-format "$ref"; then
+            echo "::error::The release destination must be a valid branch other than the freeze source."
+            exit 1
+          fi
+          if git push --force-with-lease="$ref:" origin "$CUTOFF_SHA:$ref"; then
+            exit 0
+          fi
+          current=$(git ls-remote --refs origin "$ref")
+          if [[ "$current" == "$CUTOFF_SHA"$'\t'"$ref" ]]; then
+            echo "The release branch already points to the verified cutoff."
+            exit 0
+          fi
+          echo "::error::Could not create $ref at $CUTOFF_SHA. If the branch exists, its tip must match the verified cutoff."
+          exit 1
 
   bump-next-version:
     runs-on: ubuntu-latest
     needs: [create-release-branch]
+    environment:
+      name: ${{ (inputs.release-environment != '' && inputs.dry-run && 'public') || inputs.release-environment }}
+      deployment: false
     env:
       SRC_DIR: ${{ inputs.has-src-dir && 'src/' || '' }}
       PYPROJECT_NAME: ${{ inputs.python-package }}
     steps:
       - name: Generate GitHub App token
-        if: inputs.app-id != ''
+        if: (inputs.release-environment != '' && !inputs.dry-run) || (inputs.release-environment == '' && inputs.app-id != '')
         id: app-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
-          app-id: ${{ inputs.app-id }}
-          private-key: ${{ secrets.BOT_KEY }}
+          app-id: ${{ inputs.release-environment == '' && inputs.app-id || vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets[inputs.release-environment == '' && 'BOT_KEY' || 'RELEASE_APP_PRIVATE_KEY'] }}
           permission-contents: write
           permission-pull-requests: write
 
@@ -203,12 +286,21 @@ jobs:
         id: github-token
         shell: bash --noprofile --norc -euo pipefail {0}
         env:
+          RELEASE_ENVIRONMENT: ${{ inputs.release-environment }}
+          RELEASE_APP_ID: ${{ vars.RELEASE_APP_ID }}
+          DRY_RUN: ${{ inputs.dry-run }}
           APP_ID: ${{ inputs.app-id }}
-          BOT_KEY: ${{ secrets.BOT_KEY }}
+          BOT_KEY: ${{ inputs.release-environment == '' && secrets.BOT_KEY || '' }}
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
-          LEGACY_TOKEN: ${{ inputs.use-pat && secrets.PAT || github.token }}
+          LEGACY_TOKEN: ${{ inputs.release-environment == '' && inputs.use-pat && secrets.PAT || github.token }}
         run: |
-          if [[ -n "$APP_ID" || -n "$BOT_KEY" ]]; then
+          if [[ -n "$RELEASE_ENVIRONMENT" && "$DRY_RUN" != true ]]; then
+            if [[ ! "$RELEASE_APP_ID" =~ ^[1-9][0-9]*$ || -z "$APP_TOKEN" ]]; then
+              echo "::error::The protected environment requires a valid release App ID and installation token."
+              exit 1
+            fi
+            TOKEN="$APP_TOKEN"
+          elif [[ -z "$RELEASE_ENVIRONMENT" && ( -n "$APP_ID" || -n "$BOT_KEY" ) ]]; then
             if [[ -z "$APP_ID" || -z "$BOT_KEY" || -z "$APP_TOKEN" ]]; then
               echo "::error::App authentication requires app-id, BOT_KEY, and a minted token"
               exit 1
@@ -236,47 +328,57 @@ jobs:
           PACKAGING: ${{ inputs.packaging }}
           NEXT_PRERELEASE: ${{ inputs.next-pre-release }}
           NEXT_DEV: ${{ inputs.next-dev }}
+          RELEASE_TYPE: ${{ inputs.release-type }}
         run: |
-          cd ${{ github.run_id }}
+          cd -- "$GITHUB_RUN_ID"
 
-          pushd "$SRC_DIR${PYPROJECT_NAME//.//}"
+          cd -- "$SRC_DIR${PYPROJECT_NAME//.//}"
 
-          MAJOR=$(python -c "import package_info; print(package_info.MAJOR)")
-          MINOR=$(python -c "import package_info; print(package_info.MINOR)")
+          python - <<'PY'
+          import os
+          import re
+          import uuid
+          from pathlib import Path
 
-          if [[ "${{ inputs.release-type }}" == "major" ]]; then
-            NEXT_MAJOR=$(( MAJOR + 1))
-            NEXT_MINOR=0
-          else
-            NEXT_MAJOR=$MAJOR
-            NEXT_MINOR=$(( MINOR + 1))
-          fi
+          import package_info
 
-          NEXT_PATCH=0
+          major = int(str(package_info.MAJOR), 10)
+          minor = int(str(package_info.MINOR), 10)
+          if os.environ["RELEASE_TYPE"] == "major":
+              major, minor = major + 1, 0
+          else:
+              minor += 1
+          prerelease = os.environ["NEXT_PRERELEASE"]
+          dev = os.environ["NEXT_DEV"]
+          version = f"{major}.{minor}.0{prerelease}" + (f".{dev}" if dev else "")
 
-          NEXT_VERSION="$NEXT_MAJOR.$NEXT_MINOR.$NEXT_PATCH$NEXT_PRERELEASE"
-          if [[ -n "$NEXT_DEV" ]]; then
-            NEXT_VERSION="$NEXT_VERSION.$NEXT_DEV"
-          fi
+          packaging = os.environ["PACKAGING"]
+          if packaging in ("setuptools", "hatch"):
+              fields = {"MAJOR": major, "MINOR": minor, "PATCH": 0, "PRE_RELEASE": prerelease, "DEV": dev}
+              if packaging == "hatch":
+                  fields = {"__version__": version}
+              assignments = re.compile(r"^(" + "|".join(fields) + r")\b[^\r\n]*", re.MULTILINE)
+              path = Path("package_info.py")
+              with path.open("r+", encoding="utf-8", newline="") as source:
+                  updated = assignments.sub(lambda match: f"{match[1]} = {fields[match[1]]!r}", source.read())
+                  source.seek(0)
+                  source.write(updated)
+                  source.truncate()
 
-          if [[ "$PACKAGING" == "setuptools" ]]; then
-            sed -i "/^MAJOR/c\MAJOR = $NEXT_MAJOR" package_info.py
-            sed -i "/^MINOR/c\MINOR = $NEXT_MINOR" package_info.py
-            sed -i "/^PATCH/c\PATCH = $NEXT_PATCH" package_info.py
-            sed -i "/^PRE_RELEASE/c\PRE_RELEASE = '$NEXT_PRERELEASE'" package_info.py
-            sed -i "/^DEV/c\DEV = '$NEXT_DEV'" package_info.py
-          elif [[ "$PACKAGING" == "hatch" ]]; then
-            sed -i "/^__version__/c\__version__ = '$NEXT_VERSION'" package_info.py
-          fi
-
-          echo "version=$NEXT_VERSION" | tee -a "$GITHUB_OUTPUT"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              if "\n" in version or "\r" in version:
+                  delimiter = uuid.uuid4().hex
+                  print(f"version<<{delimiter}\n{version}\n{delimiter}", file=output)
+              else:
+                  print(f"version={version}", file=output)
+          PY
 
       - name: Create Version Bump PR
         uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8
         id: create-pull-request
         if: ${{ inputs.dry-run != true }}
         with:
-          token: ${{ inputs.app-id != '' && steps.github-token.outputs.token || github.token }}
+          token: ${{ inputs.release-environment == '' && inputs.app-id == '' && github.token || steps.github-token.outputs.token }}
           path: ${{ github.run_id }}
           branch: ci/bump-${{ steps.bump-version.outputs.version }}
           title: "Version bump to `${{ steps.bump-version.outputs.version }}`"
@@ -297,20 +399,13 @@ jobs:
       RELEASE_BRANCH: ${{ needs.create-release-branch.outputs.version }}
       SLACK_WEBHOOK_ADMIN: "<!subteam^${{ secrets.SLACK_WEBHOOK_ADMIN }}>"
     steps:
-      - name: Checkout
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          repository: NVIDIA-NeMo/FW-CI-templates
-          ref: v0.17.0
-          path: send-slack-alert
-
       - name: Send Slack alert
-        uses: ./send-slack-alert/.github/actions/send-slack-alert
+        uses: $/.github/actions/send-slack-alert
         with:
           message: >
             ${{ inputs.dry-run == true && 'This is a dry-run, nothing actually happened: ' || '' }}We have frozen release branch `${{ env.RELEASE_BRANCH }}` of `${{ inputs.library-name }}` 🚀✨🎉
 
-            PSA: For automated cherry picks, please assign the label `${{ env.RELEASE_BRANCH }}` to your PR _before_ merging to `main`. A bot will attempt a cherry pick into the release branch. If it fails due to a merge-conflict, you will need to take action. Our team ${{ env.SLACK_WEBHOOK_ADMIN }} will reach out to you.
+            PSA: To backport a PR into `${{ env.RELEASE_BRANCH }}`, comment `/cherrypick to=${{ env.RELEASE_BRANCH }}` on it, before or after it merges. Autobot opens the backport PR once the source PR is merged and reports progress in the `Autobot cherrypick (${{ env.RELEASE_BRANCH }})` check. If it fails, the check says why, and our team ${{ env.SLACK_WEBHOOK_ADMIN }} can help.
 
 
           webhook: ${{ env.SLACK_WEBHOOK }}

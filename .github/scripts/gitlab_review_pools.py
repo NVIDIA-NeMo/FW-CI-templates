@@ -417,7 +417,8 @@ def apply_sides(
 
     Returns the final approval-rule snapshot. Raises when a side did not
     converge, a rule changed while a later side was being written, or one of
-    this run's required rules is left with no eligible approvers.
+    this run's required rules is left with no eligible approvers. Reviewer
+    assignment belongs to the CI-Events gym-review-router, never to this adapter.
     """
     actual = existing
     for prefix, side_changes in changes_by_side.items():
@@ -497,47 +498,6 @@ def require_current_mr(current: dict, snapshot: dict) -> None:
         False,
     ):
         raise RuntimeError("MR changed while resolving reviewers; rerun from a fresh snapshot")
-
-
-def suggested_reviewer_ids(pools: list[dict], author_id: int) -> list[int]:
-    """Return distinct eligible pool members excluding the MR author.
-
-    Args:
-        pools: Resolved optional approval pools.
-        author_id: MR author to exclude.
-
-    Returns:
-        Sorted reviewer user IDs.
-    """
-    return sorted({user_id for pool in pools for user_id in pool["user_ids"] if user_id != author_id})
-
-
-def assign_reviewers_if_empty(hostname: str, root: str, snapshot: dict, pools: list[dict]) -> dict:
-    """Assign pool members only when both the snapshot and fresh MR have no reviewers.
-
-    Args:
-        hostname: GitLab API host.
-        root: Merge request API path.
-        snapshot: Merge request used to resolve the pools.
-        pools: Eligible optional approval pools.
-
-    Returns:
-        Assignment or skip details for the job log.
-    """
-    if snapshot.get("reviewers"):
-        return {"skipped": "MR already has reviewers"}
-    reviewer_ids = suggested_reviewer_ids(pools, snapshot["author"]["id"])
-    if not reviewer_ids:
-        return {"skipped": "No eligible reviewers"}
-    current = api("glab", root, hostname)
-    require_current_mr(current, snapshot)
-    if current.get("reviewers"):
-        return {"skipped": "Reviewers were assigned during reconciliation"}
-    api("glab", root, hostname, method="PUT", body={"reviewer_ids": reviewer_ids})
-    actual = api("glab", root, hostname)
-    if not set(reviewer_ids).issubset({user["id"] for user in actual["reviewers"]}):
-        raise RuntimeError("Reviewer assignment did not converge; inspect the MR")
-    return {"assigned_reviewer_ids": reviewer_ids}
 
 
 def apply_changes(hostname: str, root: str, mr: dict, changes: list[dict]) -> None:
@@ -636,7 +596,6 @@ def main() -> None:
     problems = [problem for side in resolved for problem in side.problems] + identity_problems
     warnings = [warning for side in resolved for warning in side.warnings]
     sides, blocking, degraded = plan_sides(optional, required, fallback, enforce=args.require_codeowners)
-    reviewer_pools = optional.pools if RULE_PREFIX in sides else []
     existing = api("glab", root + "/approval_rules?per_page=100", args.gitlab_host, paginate=True)
     changes_by_side = {}
     for prefix, side_pools in sides.items():
@@ -647,7 +606,6 @@ def main() -> None:
                 raise
             # A hand-required optional pool blocks only the optional side.
             problems.append(str(error))
-            reviewer_pools = []
     # Creating an MR rule overrides inherited project rules, so any side that POSTs needs the
     # inheritance check. A failed check blocks the required side; it only skips the optional side,
     # so an advisory precondition never withholds a required repair that needs no POST.
@@ -663,7 +621,6 @@ def main() -> None:
                 blocking = inherited
             else:
                 del changes_by_side[RULE_PREFIX]
-                reviewer_pools = []
     changes = [change for side_changes in changes_by_side.values() for change in side_changes]
     if sides and not changes_by_side:
         blocking = list(problems)  # every side refused: nothing can be written safely
@@ -680,9 +637,6 @@ def main() -> None:
                 "changes": changes,
                 "problems": problems,
                 "warnings": warnings,
-                "reviewer_ids_to_assign": []
-                if mr.get("reviewers")
-                else suggested_reviewer_ids(reviewer_pools, author_id),
                 "mode": "apply" if args.apply else "dry-run",
             },
             indent=2,
@@ -692,9 +646,8 @@ def main() -> None:
         raise SystemExit("Review-pool preconditions are not satisfied; no writes performed")
     if args.apply:
         apply_sides(args.gitlab_host, root, mr, sides, changes_by_side, existing)
-        assignment = assign_reviewers_if_empty(args.gitlab_host, root, mr, reviewer_pools)
         pool_count = sum(len(sides[prefix]) for prefix in changes_by_side)
-        print(json.dumps({"applied": True, "mr": args.mr, "pool_count": pool_count, "reviewers": assignment}))
+        print(json.dumps({"applied": True, "mr": args.mr, "pool_count": pool_count}))
     if degraded:
         raise SystemExit("Code-owner pools fell back to the configured team; fix the listed problems")
     if problems:

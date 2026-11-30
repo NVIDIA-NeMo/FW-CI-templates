@@ -507,6 +507,7 @@ jobs:
         if: env.IS_INERT == 'false' && inputs.merge-protected-bump
         env:
           GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          RELEASE_APP_SLUG: ${{ steps.release-token.outputs.app-slug }}
           BUMP_TITLE: "beep boop 🤖: Bumping ${{ inputs.library-name }} to v${{ steps.bump.outputs.next-version }}"
           BUMP_BODY: "This is an automated PR to bump ${{ inputs.library-name }} to v${{ steps.bump.outputs.next-version }}."
         run: |

@@ -91,11 +91,17 @@ def linear_candidate(tip: str, bump: str, paths: list[str]) -> str:
 
 
 def read_pr(pr: BumpPR, repository: str, target: str) -> dict:
-    """Require the numbered PR to match this run's immutable head, base and repository."""
+    """Verify the release App opened the numbered PR on this run's head and base."""
     info = json.loads(
         subprocess.check_output(["gh", "api", f"repos/{repository}/pulls/{pr.number}"])
     )
     repository_id = int(os.environ["GITHUB_REPOSITORY_ID"])
+    opener = info.get("user") or {}
+    if (
+        opener.get("type") != "Bot"
+        or opener.get("login") != f"{os.environ['RELEASE_APP_SLUG']}[bot]"
+    ):
+        raise ValueError("The version bump PR was not opened by the release App.")
     if (
         info["number"] != pr.number
         or (info["base"]["repo"] or {}).get("id") != repository_id
@@ -168,6 +174,7 @@ def open_pr(tip: str, commit: str, repository: str, target: str) -> BumpPR:
     else:
         number = int(url.rpartition("/")[2])
     pr = BumpPR(tip, commit, branch, number)
+    read_pr(pr, repository, target)
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
         print(f"Version bump pull request: {url}", file=summary)
     return pr
@@ -236,6 +243,8 @@ def main() -> None:
     """Retry target movement under an explicit lease, reusing the PR for a stable tip."""
     bump, target = os.environ["BUMP_COMMIT"], os.environ["VERSION_BUMP_BRANCH"]
     repository = os.environ["GITHUB_REPOSITORY"]
+    if not os.environ.get("RELEASE_APP_SLUG"):
+        raise ValueError("Missing App slug from the protected release token.")
     names = subprocess.check_output(
         ["git", "diff", "--no-renames", "--name-only", "-z", f"{bump}^", bump]
     )

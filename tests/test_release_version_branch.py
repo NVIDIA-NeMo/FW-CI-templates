@@ -60,6 +60,10 @@ def pull_request_api():
         number = len(records) + 17
         pr = {
             "number": number,
+            "user": {
+                "type": env.get("PR_OPENER_TYPE", "Bot"),
+                "login": env.get("PR_OPENER_LOGIN", "release-fixture[bot]"),
+            },
             "state": "open",
             "merged": False,
             "merge_commit_sha": None,
@@ -132,7 +136,12 @@ def pull_request_api():
                 and pr["state"] == "open"
                 and env.get("WITHHOLD_MERGED") != "true"
             ):
-                pr.update(state="closed", merged=True, merge_commit_sha=candidate)
+                pr.update(
+                    state="closed",
+                    merged=True,
+                    merge_commit_sha=candidate,
+                    merged_by={"type": "User", "login": "fixture-admin"},
+                )
             if env.get("MISMATCH_RECEIPT") == "true" and pr["merged"]:
                 pr["merge_commit_sha"] = "0" * 40
             if pr["merged"] and env.get("RECEIPT_SNAPSHOT"):
@@ -192,6 +201,7 @@ class ReleaseVersionBranchTests(unittest.TestCase):
             "GITHUB_STEP_SUMMARY": str(self.root / "summary"),
             "GITHUB_REPOSITORY": "example/release",
             "GITHUB_REPOSITORY_ID": "1234",
+            "RELEASE_APP_SLUG": "release-fixture",
             "PULL_STATE": str(self.records),
             "PUSH_REMOTE": str(self.remote),
             "RUNNER_TEMP": str(self.root),
@@ -520,6 +530,22 @@ fi
         self.env["LOSE_PR_RESPONSE"] = "true"
         self.apply()
         self.assert_receipt(RELEASE_BRANCH, self.env["RELEASE_SHA"])
+        (record,) = json.loads(self.records.read_text())
+        self.assertEqual(
+            record["merged_by"], {"type": "User", "login": "fixture-admin"}
+        )
+
+    def test_missing_token_issuer_stops_before_scratch_creation(self):
+        """An absent App identity must stop the run before its first remote write."""
+        self.prepare_bump(RELEASE_BRANCH)
+        self.env["RELEASE_APP_SLUG"] = ""
+        output = self.apply(succeeds=False)
+        self.assertIn("Missing App slug", output)
+        self.assertEqual(json.loads(self.records.read_text()), [])
+        self.assertEqual(
+            self.git(self.remote, "for-each-ref", "--format=%(refname) %(objectname)"),
+            f"refs/heads/{RELEASE_BRANCH} {self.env['RELEASE_SHA']}",
+        )
 
     def test_unconfirmed_creation_reports_the_retained_topic(self):
         """Preserve the target and identify the scratch ref if GitHub created no PR."""
@@ -759,6 +785,35 @@ fi
         self.assertEqual(
             self.git(self.remote, "rev-parse", record["head"]["ref"]), bump
         )
+
+    def assert_recovered_foreign_opener_refused(self, login, user_type):
+        """Keep the target and disputed topic intact after ambiguous PR creation."""
+        bump = self.prepare_bump(RELEASE_BRANCH)
+        self.env.update(
+            LOSE_PR_RESPONSE="true", PR_OPENER_LOGIN=login, PR_OPENER_TYPE=user_type
+        )
+        self.refuse_target_updates()
+        output = self.apply(succeeds=False)
+        self.assertIn("was not opened by the release App", output)
+        (record,) = json.loads(self.records.read_text())
+        self.assertEqual(record["state"], "open")
+        self.assertEqual(record["head"]["sha"], bump)
+        self.assertEqual(
+            self.git(self.remote, "rev-parse", record["head"]["ref"]), bump
+        )
+        self.assertEqual(
+            self.git(self.remote, "rev-parse", RELEASE_BRANCH), self.env["RELEASE_SHA"]
+        )
+        self.assertFalse((self.root / "unexpected-update").exists())
+        self.assertFalse((self.root / "summary").exists())
+
+    def test_recovery_rejects_another_app_on_the_exact_scratch_head(self):
+        """A different App must not claim this run's PR by naming the right refs."""
+        self.assert_recovered_foreign_opener_refused("another-app[bot]", "Bot")
+
+    def test_recovery_requires_a_bot_opener(self):
+        """The matching login must come from a GitHub bot account."""
+        self.assert_recovered_foreign_opener_refused("release-fixture[bot]", "User")
 
 
 if __name__ == "__main__":

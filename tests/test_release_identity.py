@@ -236,6 +236,10 @@ gh() {
         merge = steps["Merge deploy-release branch into target"]
         cleanup = steps["Delete temporary branch"]
         protected = steps["Apply protected version bump"]
+        self.assertEqual(
+            protected["env"]["RELEASE_APP_SLUG"],
+            "${{ steps.release-token.outputs.app-slug }}",
+        )
         trusted = steps["Check out the protected bump implementation"]
         self.assertEqual(trusted["with"]["ref"], "${{ job.workflow_sha }}")
         self.assertEqual(

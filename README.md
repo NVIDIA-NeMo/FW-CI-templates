@@ -192,12 +192,14 @@ flowchart LR
   organization's verified NVIDIA email (GitLab username = local part). Extra
   GitLab members are allowed unless `--strict` is given.
 
-Pattern semantics: GitLab matches with `fnmatch(FNM_PATHNAME | FNM_DOTMATCH)`, which equals
-GitHub's matching except that a pattern naming a directory without a trailing
-slash (`/src`, `/benchmarks/larp*`) does not own the directory's contents, so
-the generator adds a `pattern/` companion line, and a trailing `/**` is written
-as the directory form. Negation and character classes are rejected. Only
-*direct* members of a group count as code owners on GitLab, which is what
+Pattern semantics: GitLab matches with `fnmatch(FNM_PATHNAME | FNM_DOTMATCH)`,
+which equals GitHub's matching except for three rewrites the generator makes: a
+pattern with an inner slash gets a leading `/` (GitHub anchors it, GitLab would
+not), a pattern without a trailing slash gets a `pattern/` companion line (it may
+name a directory whose contents GitHub owns and GitLab would not; for a file the
+companion matches nothing), and a trailing `/**` is written as the directory
+form. Negation and character classes are rejected. Only *direct* members with
+Developer access or higher count as code owners on GitLab, which is what
 `members` checks. The team map is a consumer file; keep GitLab group paths out
 of public repositories.
 

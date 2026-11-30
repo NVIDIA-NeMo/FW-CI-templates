@@ -19,6 +19,7 @@ from codeowners_to_gitlab import (
     main,
     membership_problems,
     translate,
+    verified_username,
 )
 
 MAP = {"@org/sec": "@grp/sec", "@org/docs": "@grp/docs", "@Org/Maint": "@grp/maint"}
@@ -34,11 +35,13 @@ GITHUB = "\n".join(
 )
 EXPECTED = (
     HEADER
+    + "\n"
     + "\n".join(
         [
             "* @grp/maint",
             ".github/ @grp/sec",
             "/pyproject.toml @grp/sec",
+            "/pyproject.toml/ @grp/sec",
             "/benchmarks/larp* @grp/sec @grp/maint",
             "/benchmarks/larp*/ @grp/sec @grp/maint",
         ]
@@ -48,27 +51,22 @@ EXPECTED = (
 
 
 class PatternTests(unittest.TestCase):
-    def test_identical_forms_pass_through(self):
-        for pattern in ("*", "/docs/", "docs/", "/docs/*", "/a/**/b.py", "/pyproject.toml", "README.md", "*.py"):
+    def setUp(self):
+        verified_username.cache_clear()
+
+    def test_glob_terminated_forms_pass_through(self):
+        for pattern in ("*", "/docs/", "docs/", "/docs/*", "**/docs/"):
             with self.subTest(pattern):
                 self.assertEqual(gitlab_patterns(pattern), [pattern])
 
-    def test_directory_like_names_get_a_contents_companion(self):
-        self.assertEqual(gitlab_patterns("/src"), ["/src", "/src/"])
-        self.assertEqual(gitlab_patterns("/benchmarks/larp*"), ["/benchmarks/larp*", "/benchmarks/larp*/"])
-        self.assertEqual(gitlab_patterns("docker"), ["docker", "docker/"])
-        self.assertEqual(gitlab_patterns("/.github"), ["/.github", "/.github/"], "dot-directories are directories")
-
-    def test_file_like_names_stay_single(self):
-        self.assertEqual(gitlab_patterns("/uv.lock"), ["/uv.lock"])
-        self.assertEqual(
-            gitlab_patterns("/nemo_gym/config/server_metadata.py"), ["/nemo_gym/config/server_metadata.py"]
-        )
+    def test_every_other_pattern_gets_a_contents_companion(self):
+        for pattern in ("/src", "/benchmarks/larp*", "docker", "/.github", "/conf.d", "/uv.lock", "README.md", "*.py"):
+            with self.subTest(pattern):
+                self.assertEqual(gitlab_patterns(pattern), [pattern, pattern + "/"])
 
     def test_inner_slash_anchors_to_the_root_like_github(self):
         self.assertEqual(gitlab_patterns("docs/api/"), ["/docs/api/"])
-        self.assertEqual(gitlab_patterns("nemo_gym/cli.py"), ["/nemo_gym/cli.py"])
-        self.assertEqual(gitlab_patterns("**/docs/"), ["**/docs/"])
+        self.assertEqual(gitlab_patterns("nemo_gym/cli.py"), ["/nemo_gym/cli.py", "/nemo_gym/cli.py/"])
 
     def test_trailing_globstar_becomes_directory_form(self):
         self.assertEqual(gitlab_patterns("/docs/**"), ["/docs/"])
@@ -111,23 +109,26 @@ class TranslateTests(unittest.TestCase):
 
 
 class MembershipTests(unittest.TestCase):
-    def test_missing_and_unmapped_members_are_reported_and_extras_only_in_strict_mode(self):
+    def test_missing_unmapped_and_ineligible_members_are_reported(self):
         github = {"@org/sec": ({"Ann", "bob"}, ["cannot map GitHub login ghost (no verified @nvidia.com email)"])}
-        gitlab = {"@grp/sec": {"ann", "zed"}}
-
-        def lookup(team):
-            return github.get(team, (set(), []))
-
-        problems = membership_problems(MAP, lookup, lambda g: gitlab.get(g, set()))
+        gitlab = {"@grp/sec": ({"ann", "zed"}, ["rep has access level 20 (below Developer)"])}
+        problems = membership_problems(MAP, lambda t: github.get(t, (set(), [])), lambda g: gitlab.get(g, (set(), [])))
         self.assertEqual(
             problems,
             [
-                "@grp/sec: cannot map GitHub login ghost (no verified @nvidia.com email)",
+                "@grp/sec: rep has access level 20 (below Developer)",
+                "@grp/sec: cannot map GitHub login ghost (no verified @nvidia.com email) (on @org/sec)",
                 "@grp/sec: missing bob (on @org/sec)",
             ],
         )
-        strict = membership_problems(MAP, lookup, lambda g: gitlab.get(g, set()), strict=True)
-        self.assertIn("@grp/sec: extra zed (not on @org/sec)", strict)
+
+    def test_strict_mode_unions_every_team_mapped_to_one_group(self):
+        team_map = {"@org/a": "@grp/shared", "@org/b": "@grp/shared"}
+        github = {"@org/a": ({"ann"}, []), "@org/b": ({"bob"}, [])}
+        gitlab = {"@grp/shared": ({"ann", "bob", "zed"}, [])}
+        strict = membership_problems(team_map, github.__getitem__, gitlab.__getitem__, strict=True)
+        self.assertEqual(strict, ["@grp/shared: extra zed (on none of @org/a @org/b)"])
+        self.assertEqual(membership_problems(team_map, github.__getitem__, gitlab.__getitem__), [])
 
     def test_user_entries_in_the_map_are_not_teams(self):
         calls = []
@@ -136,15 +137,21 @@ class MembershipTests(unittest.TestCase):
             calls.append(team)
             return set(), []
 
-        self.assertEqual(membership_problems({"@alice": "@alice_gl", "@org/t": "@g/t"}, lookup, lambda g: set()), [])
+        self.assertEqual(
+            membership_problems({"@alice": "@alice_gl", "@org/t": "@g/t"}, lookup, lambda g: (set(), [])), []
+        )
         self.assertEqual(calls, ["@org/t"])
 
 
 class FetcherTests(unittest.TestCase):
-    def test_run_flattens_paginated_pages_and_reports_failures(self):
+    def setUp(self):
+        verified_username.cache_clear()
+
+    def test_run_flattens_paginated_pages_forwards_input_and_reports_failures(self):
         ok = subprocess.CompletedProcess([], 0, stdout='[{"login": "ann"}]\n[{"login": "bob"}]', stderr="")
-        with patch("codeowners_to_gitlab.subprocess.run", return_value=ok):
-            self.assertEqual([m["login"] for m in _run(["gh", "api", "x"])], ["ann", "bob"])
+        with patch("codeowners_to_gitlab.subprocess.run", return_value=ok) as run:
+            self.assertEqual([m["login"] for m in _run(["gh", "api", "x"], input="{}")], ["ann", "bob"])
+        self.assertEqual(run.call_args.kwargs["input"], "{}")
         bad = subprocess.CompletedProcess([], 1, stdout="", stderr="HTTP 404: Not Found")
         with patch("codeowners_to_gitlab.subprocess.run", return_value=bad):
             with self.assertRaisesRegex(RuntimeError, "exit 1.*gh api x\nHTTP 404"):
@@ -153,21 +160,21 @@ class FetcherTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "timed out"):
                 _run(["gh", "api", "x"])
 
-    def test_github_team_usernames_maps_verified_emails_and_reports_the_rest(self):
+    def test_github_team_usernames_maps_verified_emails_once_and_reports_the_rest(self):
         emails = {
             "ann": {"data": {"user": {"organizationVerifiedDomainEmails": ["Ann@NVIDIA.com", "ann@example.com"]}}},
             "bob": {"data": {"user": None}},
             "cat": {"data": {"user": {"organizationVerifiedDomainEmails": []}}},
         }
 
-        def graphql(payload):
-            return [emails[json.loads(payload)["variables"]["l"]]]
+        def fake_run(command, *, input=None):
+            if command[2] == "graphql":
+                return [emails[json.loads(input)["variables"]["l"]]]
+            return [{"login": "ann"}, {"login": "bob"}, {"login": "cat"}]
 
-        with (
-            patch("codeowners_to_gitlab._run", return_value=[{"login": "ann"}, {"login": "bob"}, {"login": "cat"}]),
-            patch("codeowners_to_gitlab._graphql", side_effect=graphql),
-        ):
+        with patch("codeowners_to_gitlab._run", side_effect=fake_run) as run:
             usernames, problems = github_team_usernames("@org/sec")
+            github_team_usernames("@org/other")
         self.assertEqual(usernames, {"ann"})
         self.assertEqual(
             problems,
@@ -176,11 +183,19 @@ class FetcherTests(unittest.TestCase):
                 "cannot map GitHub login cat (no verified @nvidia.com email)",
             ],
         )
+        graphql_calls = [c for c in run.call_args_list if c.args[0][2] == "graphql"]
+        self.assertEqual(len(graphql_calls), 3, "each login is resolved once across teams")
 
-    def test_gitlab_group_usernames_uses_direct_members_only(self):
-        members = [{"username": "ann", "state": "active"}, {"username": "old", "state": "blocked"}]
+    def test_gitlab_group_usernames_keeps_active_developers_and_reports_the_rest(self):
+        members = [
+            {"username": "ann", "state": "active", "access_level": 30},
+            {"username": "old", "state": "blocked", "access_level": 40},
+            {"username": "rep", "state": "active", "access_level": 20},
+        ]
         with patch("codeowners_to_gitlab._run", return_value=members) as run:
-            self.assertEqual(gitlab_group_usernames("@dl/nemo/gym-core", "gitlab.example"), {"ann"})
+            usernames, problems = gitlab_group_usernames("@dl/nemo/gym-core", "gitlab.example")
+        self.assertEqual((usernames, problems), ({"ann"}, ["rep has access level 20 (below Developer)"]))
+        self.assertEqual(run.call_args.args[0][2:4], ["--hostname", "gitlab.example"])
         self.assertIn("groups/dl%2Fnemo%2Fgym-core/members?per_page=100", run.call_args.args[0])
 
 
@@ -197,6 +212,8 @@ class CliTests(unittest.TestCase):
             (root / "map.json").write_text(json.dumps(MAP))
             code, out = self.run_cli("generate", str(root / "github"), str(root / "map.json"))
             self.assertEqual((code, out), (0, EXPECTED))
+            code, out = self.run_cli("generate", str(root / "github"), str(root / "map.json"), "--include-suggested")
+            self.assertIn("^[Suggested]", out)
             (root / "gitlab").write_text(EXPECTED)
             self.assertEqual(
                 self.run_cli("check", str(root / "github"), str(root / "map.json"), str(root / "gitlab"))[0], 0
@@ -208,6 +225,8 @@ class CliTests(unittest.TestCase):
             (root / "github").write_text("/x @org/unknown\n")
             self.assertEqual(self.run_cli("generate", str(root / "github"), str(root / "map.json"))[0], 2)
             self.assertEqual(self.run_cli("generate", str(root / "absent"), str(root / "map.json"))[0], 2)
+            (root / "map.json").write_text("[1, 2]")
+            self.assertEqual(self.run_cli("generate", str(root / "github"), str(root / "map.json"))[0], 2)
 
     def test_members_cli_reports_problems_and_exit_code(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -215,7 +234,7 @@ class CliTests(unittest.TestCase):
             team_map.write_text(json.dumps({"@org/sec": "@grp/sec"}))
             with (
                 patch("codeowners_to_gitlab.github_team_usernames", return_value=({"ann", "bob"}, [])),
-                patch("codeowners_to_gitlab.gitlab_group_usernames", return_value={"ann", "zed"}) as groups,
+                patch("codeowners_to_gitlab.gitlab_group_usernames", return_value=({"ann", "zed"}, [])) as groups,
             ):
                 code, out = self.run_cli("members", str(team_map), "--gitlab-host", "gitlab.example")
                 self.assertEqual((code, out.strip()), (1, "@grp/sec: missing bob (on @org/sec)"))
@@ -224,7 +243,7 @@ class CliTests(unittest.TestCase):
                 self.assertIn("extra zed", out)
             with (
                 patch("codeowners_to_gitlab.github_team_usernames", return_value=({"ann"}, [])),
-                patch("codeowners_to_gitlab.gitlab_group_usernames", return_value={"ann"}),
+                patch("codeowners_to_gitlab.gitlab_group_usernames", return_value=({"ann"}, [])),
             ):
                 self.assertEqual(self.run_cli("members", str(team_map), "--gitlab-host", "h")[0], 0)
             with patch("codeowners_to_gitlab.github_team_usernames", side_effect=RuntimeError("gh failed")):

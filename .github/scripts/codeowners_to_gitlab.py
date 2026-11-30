@@ -19,27 +19,32 @@ owner missing from the team map, an owner-less line (GitLab cannot un-own a path
 that an earlier line owns), or non-CODEOWNERS syntax.
 
 `members` compares GitHub teams with the direct members of the mapped GitLab
-groups (only direct members count as code owners on GitLab). GitHub logins map
-through the organization's verified NVIDIA email: the GitLab username is the
-local part of that email. A member without such an email is reported, not
-skipped. Extra GitLab members are allowed unless `--strict` is given.
+groups (only direct members with Developer access or higher count as code owners
+on GitLab). GitHub logins map through the organization's verified NVIDIA email:
+the GitLab username is the local part of that email. A member without such an
+email, or a GitLab member below Developer, is reported, not skipped. Extra GitLab
+members are allowed unless `--strict` is given.
 """
 
 from __future__ import annotations
 
 import argparse
 import difflib
+import functools
 import json
 import subprocess
 import sys
+from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from codeowners_suggestions import parse_codeowners  # noqa: E402
 
-HEADER = "# GENERATED from .github/CODEOWNERS by codeowners_to_gitlab.py -- do not edit by hand.\n"
+HEADER = "# GENERATED from .github/CODEOWNERS by codeowners_to_gitlab.py -- do not edit by hand."
 EMAIL_DOMAIN = "@nvidia.com"
+DEVELOPER = 30
+Members = tuple[set[str], list[str]]  # usernames, problems
 
 
 def gitlab_patterns(pattern: str) -> list[str]:
@@ -52,10 +57,10 @@ def gitlab_patterns(pattern: str) -> list[str]:
 
     - a pattern with a slash inside is anchored to the root on GitHub but not on
       GitLab, so a leading ``/`` is added;
-    - a pattern that may name a directory without a trailing ``/`` (``/src``,
-      ``/.github``, ``/benchmarks/larp*``) owns the directory's contents on GitHub
-      but not on GitLab, so a ``pattern/`` companion line is added. A last segment
-      with an extension (``/uv.lock``, ``*.py``) is a file;
+    - a pattern without a trailing ``/`` may name a directory (``/src``,
+      ``/conf.d``, ``/benchmarks/larp*``), whose contents GitHub owns and GitLab
+      does not, so a ``pattern/`` companion line is always added. For a real file
+      the companion matches nothing and is harmless;
     - a trailing ``/**`` recurses on GitHub but matches one level on GitLab, so
       it is rewritten to the directory form.
     """
@@ -67,9 +72,7 @@ def gitlab_patterns(pattern: str) -> list[str]:
         return [pattern]
     if pattern.endswith("/**"):
         return [pattern[:-2]]
-    last = pattern.rsplit("/", 1)[-1]
-    file_like = "." in last[1:]  # an extension means a file (`/uv.lock`, `*.py`); `larp*`, `.github` may be directories
-    return [pattern] if file_like else [pattern, pattern + "/"]
+    return [pattern, pattern + "/"]
 
 
 def _owners(rule: dict) -> list[str]:
@@ -113,15 +116,15 @@ def translate(github_text: str, team_map: dict[str, str], *, include_suggested: 
             for pattern in gitlab_patterns(rule["pattern"])
         ]
 
-    body = [HEADER.rstrip("\n")] + lines("enforced_rules")
+    body = [HEADER] + lines("enforced_rules")
     if include_suggested and parsed["suggest_rules"]:
         body += ["", "^[Suggested]"] + lines("suggest_rules")
     return "\n".join(body) + "\n"
 
 
-def check(github_text: str, team_map: dict[str, str], gitlab_text: str, **options) -> str:
+def check(github_text: str, team_map: dict[str, str], gitlab_text: str, *, include_suggested: bool = False) -> str:
     """Return a unified diff between the committed GitLab file and what it should be ('' when current)."""
-    generated = translate(github_text, team_map, **options)
+    generated = translate(github_text, team_map, include_suggested=include_suggested)
     if generated == gitlab_text:
         return ""
     return "".join(
@@ -131,41 +134,50 @@ def check(github_text: str, team_map: dict[str, str], gitlab_text: str, **option
 
 def membership_problems(
     team_map: dict[str, str],
-    github_members: Callable[[str], tuple[set[str], list[str]]],
-    gitlab_members: Callable[[str], set[str]],
+    github_members: Callable[[str], Members],
+    gitlab_members: Callable[[str], Members],
     *,
     strict: bool = False,
 ) -> list[str]:
-    """Compare each GitHub team with its mapped GitLab group.
+    """Compare the GitHub teams mapped to each GitLab group with that group's eligible members.
 
     Args:
         team_map: GitHub mention -> GitLab mention; only ``@org/team`` entries are teams.
         github_members: Team mention -> (GitLab usernames of its members, problems
             for members that could not be mapped).
-        gitlab_members: Group mention -> usernames of the group's direct members.
-        strict: Also report GitLab members who are not on the GitHub team.
+        gitlab_members: Group mention -> (usernames of eligible direct members,
+            problems for members that cannot approve).
+        strict: Also report GitLab members who are on none of the mapped teams.
 
     Returns:
-        One line per problem, grouped by team; empty when the groups satisfy the policy.
+        One line per problem, grouped by GitLab group; empty when the groups satisfy the policy.
     """
-    problems = []
+    teams_by_group: dict[str, list[str]] = defaultdict(list)
     for team, group in sorted(team_map.items()):
-        if "/" not in team:
-            continue
-        expected, unmapped = github_members(team)
-        actual = {user.casefold() for user in gitlab_members(group)}
-        expected = {user.casefold() for user in expected}
-        problems += [f"{group}: {problem}" for problem in unmapped]
-        problems += [f"{group}: missing {user} (on {team})" for user in sorted(expected - actual)]
+        if "/" in team:
+            teams_by_group[group].append(team)
+    problems = []
+    for group, teams in sorted(teams_by_group.items()):
+        actual, group_problems = gitlab_members(group)
+        actual = {user.casefold() for user in actual}
+        problems += [f"{group}: {problem}" for problem in group_problems]
+        expected: dict[str, str] = {}
+        for team in teams:
+            usernames, unmapped = github_members(team)
+            problems += [f"{group}: {problem} (on {team})" for problem in unmapped]
+            expected.update({user.casefold(): team for user in usernames})
+        problems += [f"{group}: missing {user} (on {expected[user]})" for user in sorted(set(expected) - actual)]
         if strict:
-            problems += [f"{group}: extra {user} (not on {team})" for user in sorted(actual - expected)]
+            problems += [
+                f"{group}: extra {user} (on none of {' '.join(teams)})" for user in sorted(actual - set(expected))
+            ]
     return problems
 
 
-def _run(command: list[str]) -> list:
+def _run(command: list[str], *, input: str | None = None) -> list:
     """Run a provider CLI and decode its JSON output, flattening paginated pages."""
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+        result = subprocess.run(command, input=input, capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"timed out: {' '.join(command)}") from None
     if result.returncode:
@@ -178,73 +190,84 @@ def _run(command: list[str]) -> list:
     return [item for page in pages for item in (page if isinstance(page, list) else [page])]
 
 
-def github_team_usernames(team: str) -> tuple[set[str], list[str]]:
-    """GitLab usernames for a GitHub team, via each member's verified NVIDIA email."""
+@functools.cache
+def verified_username(login: str, organization: str) -> str:
+    """GitLab username for one GitHub login via the organization's verified NVIDIA email ('' if none)."""
+    query = "query($l:String!,$o:String!){user(login:$l){organizationVerifiedDomainEmails(login:$o)}}"
+    payload = json.dumps({"query": query, "variables": {"l": login, "o": organization}})
+    (data,) = _run(["gh", "api", "graphql", "--input", "-"], input=payload)
+    emails = ((data.get("data") or {}).get("user") or {}).get("organizationVerifiedDomainEmails") or []
+    nvidia = [email.lower() for email in emails if email.lower().endswith(EMAIL_DOMAIN)]
+    return nvidia[0].split("@", 1)[0] if nvidia else ""
+
+
+def github_team_usernames(team: str) -> Members:
+    """GitLab usernames for a GitHub team, plus a problem per member without a verified NVIDIA email."""
     organization, slug = team.removeprefix("@").split("/", 1)
     members = _run(["gh", "api", "--paginate", f"orgs/{organization}/teams/{slug}/members?per_page=100"])
     usernames, problems = set(), []
     for member in members:
-        login = member["login"]
-        query = json.dumps(
-            {
-                "query": "query($l:String!,$o:String!){user(login:$l){organizationVerifiedDomainEmails(login:$o)}}",
-                "variables": {"l": login, "o": organization},
-            }
-        )
-        (data,) = _graphql(query)
-        emails = [
-            e.lower()
-            for e in ((data.get("data") or {}).get("user") or {}).get("organizationVerifiedDomainEmails") or []
-        ]
-        nvidia = [e for e in emails if e.endswith(EMAIL_DOMAIN)]
-        if nvidia:
-            usernames.add(nvidia[0].split("@", 1)[0])
+        username = verified_username(member["login"], organization)
+        if username:
+            usernames.add(username)
         else:
-            problems.append(f"cannot map GitHub login {login} (no verified {EMAIL_DOMAIN} email)")
+            problems.append(f"cannot map GitHub login {member['login']} (no verified {EMAIL_DOMAIN} email)")
     return usernames, problems
 
 
-def _graphql(payload: str) -> list:
-    """POST one GraphQL request through gh; separate so tests can stub it."""
-    try:
-        result = subprocess.run(
-            ["gh", "api", "graphql", "--input", "-"], input=payload, capture_output=True, text=True, timeout=120
-        )
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("timed out: gh api graphql") from None
-    if result.returncode:
-        raise RuntimeError(f"failed (exit {result.returncode}): gh api graphql\n{result.stderr.strip()}")
-    return [json.loads(result.stdout)]
-
-
-def gitlab_group_usernames(group: str, hostname: str) -> set[str]:
-    """Direct members of a GitLab group, by full path mention."""
+def gitlab_group_usernames(group: str, hostname: str) -> Members:
+    """Eligible direct members of a GitLab group (active, Developer or higher), plus a problem per ineligible one."""
     path = group.removeprefix("@").replace("/", "%2F")
     members = _run(["glab", "api", "--hostname", hostname, "--paginate", f"groups/{path}/members?per_page=100"])
-    return {member["username"] for member in members if member.get("state", "active") == "active"}
+    usernames, problems = set(), []
+    for member in members:
+        if member.get("state", "active") != "active":
+            continue
+        if member.get("access_level", 0) >= DEVELOPER:
+            usernames.add(member["username"])
+        else:
+            problems.append(f"{member['username']} has access level {member.get('access_level')} (below Developer)")
+    return usernames, problems
+
+
+def load_team_map(path: Path) -> dict[str, str]:
+    """Read the consumer's team map and reject anything but a string-to-string object."""
+    team_map = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(team_map, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in team_map.items()
+    ):
+        raise ValueError(f"{path}: team map must be a JSON object of GitHub mention -> GitLab mention")
+    return team_map
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Define the three subcommands."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("generate", "check"):
-        sub = commands.add_parser(name)
-        sub.add_argument("github_file", type=Path)
-        sub.add_argument("team_map", type=Path)
+    for name, text in (
+        ("generate", "print the GitLab CODEOWNERS"),
+        ("check", "fail when the committed GitLab file is stale"),
+    ):
+        sub = commands.add_parser(name, help=text)
+        sub.add_argument("github_file", type=Path, help="path to .github/CODEOWNERS")
+        sub.add_argument("team_map", type=Path, help="JSON object: GitHub mention -> GitLab mention")
         if name == "check":
-            sub.add_argument("gitlab_file", type=Path)
-        sub.add_argument("--include-suggested", action="store_true")
-    members = commands.add_parser("members")
-    members.add_argument("team_map", type=Path)
-    members.add_argument("--gitlab-host", required=True)
-    members.add_argument("--strict", action="store_true")
+            sub.add_argument("gitlab_file", type=Path, help="the committed GitLab CODEOWNERS to compare")
+        sub.add_argument(
+            "--include-suggested", action="store_true", help="emit `# suggest:` lines as an optional section"
+        )
+    members = commands.add_parser("members", help="fail when a GitHub team member is missing from its GitLab group")
+    members.add_argument("team_map", type=Path, help="JSON object: GitHub mention -> GitLab mention")
+    members.add_argument("--gitlab-host", required=True, help="GitLab hostname for glab")
+    members.add_argument("--strict", action="store_true", help="also report GitLab members on none of the mapped teams")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run one subcommand; 0 ok, 1 policy violated, 2 cannot evaluate."""
     args = parse_args(argv)
     try:
-        team_map = json.loads(args.team_map.read_text(encoding="utf-8"))
+        team_map = load_team_map(args.team_map)
         if args.command == "members":
             problems = membership_problems(
                 team_map,
@@ -255,12 +278,12 @@ def main(argv: list[str] | None = None) -> int:
             print("\n".join(problems) if problems else "GitLab groups contain every GitHub team member")
             return 1 if problems else 0
         github_text = args.github_file.read_text(encoding="utf-8")
-        options = {"include_suggested": args.include_suggested}
         if args.command == "generate":
-            sys.stdout.write(translate(github_text, team_map, **options))
+            sys.stdout.write(translate(github_text, team_map, include_suggested=args.include_suggested))
             return 0
-        diff = check(github_text, team_map, args.gitlab_file.read_text(encoding="utf-8"), **options)
-    except (OSError, ValueError, RuntimeError) as error:
+        gitlab_text = args.gitlab_file.read_text(encoding="utf-8")
+        diff = check(github_text, team_map, gitlab_text, include_suggested=args.include_suggested)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
     if diff:

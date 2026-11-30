@@ -10,15 +10,72 @@ from pathlib import Path
 
 WORKFLOWS = {
     "reviewers": "suggest-reviewers.yml",
+    "reviewer-handoff": "suggest-reviewers.yml",
     "membership": "validate-codeowners-membership.yml",
 }
 MIRROR_WORKFLOW = ".github/workflows/cicd-main.yml"
 COPY_PR_BOT_ID = 138252374
+HANDOFF_QUERY = """
+query($owner:String!, $repo:String!, $file:String!) {
+  repository(owner:$owner, name:$repo) {
+    object(expression:$file) { __typename ... on Blob { isTruncated text } }
+  }
+}
+"""
 
 
 def github(path):
     """Read authoritative metadata with the current repository's job token."""
     return json.loads(subprocess.check_output(["gh", "api", path]))
+
+
+def reviewer_workflow(repository, sha):
+    """Read the reviewer declaration from the verified commit, allowing a missing file."""
+    owner, repo = repository.split("/")
+    path = f"{sha}:.github/workflows/{WORKFLOWS['reviewer-handoff']}"
+    result = subprocess.check_output(
+        [
+            "gh",
+            "api",
+            "graphql",
+            "-f",
+            f"query={HANDOFF_QUERY}",
+            "-f",
+            f"owner={owner}",
+            "-f",
+            f"repo={repo}",
+            "-f",
+            f"file={path}",
+        ]
+    )
+    obj = json.loads(result)["data"]["repository"]["object"]
+    if obj is None:
+        return ""
+    if (
+        obj["__typename"] != "Blob"
+        or obj["isTruncated"]
+        or not isinstance(obj["text"], str)
+    ):
+        raise ValueError("Could not read the reviewer handoff declaration")
+    return obj["text"]
+
+
+def protected_handoff(env, event, context, read_workflow):
+    """Select the default writer only for manual runs or explicitly migrated mirror heads."""
+    if env["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+        return True
+    if event["action"] != "requested" or event["workflow_run"]["run_attempt"] != 1:
+        raise ValueError(
+            "Reviewer handoff requires the first CI request for an approved push"
+        )
+    source = read_workflow(env["GITHUB_REPOSITORY"], context["head"]["sha"])
+    if not source:
+        return False
+    parser = Path(__file__).with_name("reviewer_handoff.rb")
+    result = subprocess.check_output(
+        ["ruby", "--disable-gems", str(parser)], input=source, text=True
+    )
+    return {"true": True, "false": False}[result.strip()]
 
 
 def mirror_context(event):
@@ -61,7 +118,7 @@ def verified_context(env, event, read):
     event_name = env["GITHUB_EVENT_NAME"]
     if operation == "membership" and event_name in {"schedule", "workflow_dispatch"}:
         return None
-    if operation != "reviewers":
+    if operation not in {"reviewers", "reviewer-handoff"}:
         raise ValueError("Membership validation requires a schedule or manual dispatch")
     number, mirror_sha = env["PR_NUMBER"], ""
     if event_name == "workflow_run" and not number:
@@ -105,6 +162,11 @@ def main():
     if context:
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
             print("pr-info=" + json.dumps(context, separators=(",", ":")), file=output)
+            if os.environ["OPERATION"] == "reviewer-handoff":
+                handoff = protected_handoff(
+                    os.environ, event, context, reviewer_workflow
+                )
+                print(f"protected-handoff={str(handoff).lower()}", file=output)
 
 
 if __name__ == "__main__":

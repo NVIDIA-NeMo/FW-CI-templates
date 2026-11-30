@@ -648,12 +648,25 @@ def main() -> None:
             # A hand-required optional pool blocks only the optional side.
             problems.append(str(error))
             reviewer_pools = []
+    # Creating an MR rule overrides inherited project rules, so any side that POSTs needs the
+    # inheritance check. A failed check blocks the required side; it only skips the optional side,
+    # so an advisory precondition never withholds a required repair that needs no POST.
+    posting = {prefix for prefix, side in changes_by_side.items() if any(c["method"] == "POST" for c in side)}
+    if posting and not blocking:
+        try:
+            inherited = approval_inheritance_problems(api("glab", root + "/approval_state", args.gitlab_host))
+        except RuntimeError as error:
+            inherited = [f"approval state unavailable: {error}"]
+        if inherited:
+            problems += inherited
+            if REQUIRED_PREFIX in posting:
+                blocking = inherited
+            else:
+                del changes_by_side[RULE_PREFIX]
+                reviewer_pools = []
     changes = [change for side_changes in changes_by_side.values() for change in side_changes]
     if sides and not changes_by_side:
         blocking = list(problems)  # every side refused: nothing can be written safely
-    if not blocking and any(change["method"] == "POST" for change in changes):
-        blocking = approval_inheritance_problems(api("glab", root + "/approval_state", args.gitlab_host))
-        problems += blocking
     problems, warnings = sorted(set(problems)), sorted(set(warnings))
     print(
         json.dumps(

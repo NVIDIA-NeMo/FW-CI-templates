@@ -1020,7 +1020,9 @@ class RequiredCodeOwnerPoolTests(unittest.TestCase):
             ("/src/foo\\**/ @org/sec", ["src/foo*/a.py", "src/foo*bar/a.py"], sec),
             ("/src/foo\\**/ @org/sec", ["src/foobar/a.py"], []),
             ("/src/sec**/**/ @org/sec", ["src/secret/d/a.py"], sec),
-            ("* @org/a\n/src/sec**/**/ @org/sec", ["src/secret/a.py"], [["@org/a"]]),
+            ("/src/sec**/**/ @org/sec", ["src/secret/a.py"], sec),
+            ("* @org/a\n/src/s*/**/ @org/sec", ["src/secret/a.py"], [["@org/a"]]),
+            ("/src/s*/**/ @org/sec", ["src/secret/d/a.py"], sec),
             ("* @org/sec\n/src/[ab].py", ["src/a.py"], sec),
             ("/src/[ab].py @org/sec", ["src/[ab].py"], sec),
         ]
@@ -1511,6 +1513,36 @@ class RequiredCodeOwnerPoolTests(unittest.TestCase):
             argv += ["--github-repository", "o/r", "--require-codeowners", "--codeowners-fallback", value]
             with self.subTest(value=value), patch("sys.argv", argv), patch("sys.stderr"), self.assertRaises(SystemExit):
                 parse_args()
+
+    def test_optional_inheritance_check_failure_does_not_withhold_a_required_repair(self):
+        """Only the optional side needs to POST; a failed approval-state read skips it, the required PUT lands."""
+        identities = {"ann": "ann", "bob": "bob", "mia": "mia", "dan": "dan"}
+        members = [self.member(10, "ann"), self.member(11, "bob"), self.member(12, "mia"), self.member(13, "dan")]
+        existing = {
+            1: {"id": 1, "name": REQUIRED_PREFIX + "@org/arch", "approvals_required": 0, "rule_type": "regular"},
+            2: {"id": 2, "name": REQUIRED_PREFIX + "@org/bio @org/maint", "approvals_required": 0},
+        }
+        existing[1].update(users=[{"id": 10}], groups=[])
+        existing[2].update(rule_type="regular", users=[{"id": 11}, {"id": 12}], groups=[])
+
+        def failing_state(api, rules):
+            def failing_api(provider, endpoint, hostname="", *, method="GET", body=None, paginate=False):
+                if endpoint.endswith("/approval_state"):
+                    raise RuntimeError("glab GET approval_state failed (exit 1)")
+                return api(provider, endpoint, hostname, method=method, body=body, paginate=paginate)
+
+            return failing_api
+
+        with (
+            patch.object(self, "RULES", self.RULES + "\n# suggest: /README.md @org/docs"),
+            patch.dict(self.TEAMS, {"@org/docs": ["dan"]}),
+        ):
+            plan, writes, failure = self.run_main(identities, members, "--apply", rules=existing, wrap=failing_state)
+        self.assertIn("approval state unavailable: glab GET approval_state failed (exit 1)", plan["problems"])
+        self.assertEqual([method for method, _, _ in writes], ["PUT", "PUT"], "required repairs only")
+        self.assertEqual({rule["approvals_required"] for rule in self.rules.values()}, {1})
+        self.assertEqual(plan["reviewer_ids_to_assign"], [])
+        self.assertIn("reconciled with problems", failure)
 
     def test_fallback_requires_the_enforcement_flag(self):
         argv = ["script", "--gitlab-host", "h", "--project", "1", "--mr", "2", "--target-branch", "b"]

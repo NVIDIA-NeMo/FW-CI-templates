@@ -86,7 +86,10 @@ def to_glob(pattern: str) -> list[str]:
         if parts[-1] == "**":
             while parts and parts[-1] == "**":
                 parts.pop()
-            parts.append("*")
+            # git quirk, verified with check-ignore: after a component that itself contains
+            # "**" ("sec**"), the trailing globstar may match zero directories.
+            if not parts or "**" not in parts[-1]:
+                parts.append("*")
         globs = ["/".join(parts) + "/**"]
     elif p.endswith(("/*", "/**")):
         globs = [p]

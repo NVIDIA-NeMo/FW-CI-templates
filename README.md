@@ -162,6 +162,45 @@ python3 -m unittest discover -s .github/scripts -p 'test_review_suggestions.py'
 actionlint .github/workflows/_suggest_reviewers.yml .github/workflows/pre-flight.yml
 ```
 
+## GitHub CODEOWNERS on GitLab
+
+`codeowners_to_gitlab.py` mirrors a GitHub `.github/CODEOWNERS` onto GitLab's
+native `.gitlab/CODEOWNERS`, so GitLab enforces the same code-owner approvals
+with its own "Require approval from code owners" protected-branch setting: the
+rules exist from merge-request creation, need no job to run, and cannot be
+edited in a merge request.
+
+```mermaid
+flowchart LR
+    GH[.github/CODEOWNERS] --> T[codeowners_to_gitlab.py generate]
+    Map[team map: GitHub team -> GitLab group] --> T
+    T --> GL[.gitlab/CODEOWNERS on the GitLab branch]
+    GH --> C[check in MR pipelines]
+    GL --> C
+    Teams[GitHub teams] --> M[members: every GitHub member is a direct GitLab group member]
+    Groups[GitLab groups] --> M
+```
+
+- `generate GITHUB_FILE TEAM_MAP` prints the GitLab file. Enforced lines go into
+  GitLab's unnamed default section, so "last match wins" stays global as on
+  GitHub. `# suggest:` lines are dropped (`--include-suggested` emits them as one
+  optional section). An owner missing from the map is an error, never a silent drop.
+- `check GITHUB_FILE TEAM_MAP GITLAB_FILE` exits 1 with a diff when the committed
+  GitLab file is stale. Run it in GitLab merge-request pipelines.
+- `members TEAM_MAP --gitlab-host HOST` exits 1 when a GitHub team member is not a
+  direct member of the mapped GitLab group. GitHub logins map through the
+  organization's verified NVIDIA email (GitLab username = local part). Extra
+  GitLab members are allowed unless `--strict` is given.
+
+Pattern semantics: GitLab matches with `fnmatch(FNM_PATHNAME)`, which equals
+GitHub's matching except that a pattern naming a directory without a trailing
+slash (`/src`, `/benchmarks/larp*`) does not own the directory's contents, so
+the generator adds a `pattern/` companion line, and a trailing `/**` is written
+as the directory form. Negation and character classes are rejected. Only
+*direct* members of a group count as code owners on GitLab, which is what
+`members` checks. The team map is a consumer file; keep GitLab group paths out
+of public repositories.
+
 ## Guardwords checks
 
 The reusable `_guardwords_check.yml` workflow scans added diff lines and optionally

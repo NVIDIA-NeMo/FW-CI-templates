@@ -192,7 +192,7 @@ flowchart LR
   organization's verified NVIDIA email (GitLab username = local part). Extra
   GitLab members are allowed unless `--strict` is given.
 
-Pattern semantics: GitLab matches with `fnmatch(FNM_PATHNAME)`, which equals
+Pattern semantics: GitLab matches with `fnmatch(FNM_PATHNAME | FNM_DOTMATCH)`, which equals
 GitHub's matching except that a pattern naming a directory without a trailing
 slash (`/src`, `/benchmarks/larp*`) does not own the directory's contents, so
 the generator adds a `pattern/` companion line, and a trailing `/**` is written

@@ -8,22 +8,21 @@ Three commands, all deterministic and side-effect free:
   generate  GITHUB_FILE TEAM_MAP        write the GitLab file to stdout
   check     GITHUB_FILE TEAM_MAP GITLAB_FILE
                                         exit 1 with a diff when the committed GitLab file is stale
-  members   TEAM_MAP [--strict]         exit 1 when a GitHub team member is missing from its GitLab group
+  members   TEAM_MAP --gitlab-host HOST [--strict]
+                                        exit 1 when a GitHub team member is missing from its GitLab group
 
 The enforced GitHub lines become GitLab's unnamed default section, so "last match
 wins" stays global exactly as on GitHub. `# suggest:` lines are advisory on GitHub
 and are dropped; `--include-suggested` emits them as one optional section instead.
-An owner missing from the team map is a hard error: a silently dropped owner would
-silently un-enforce a rule.
+Anything that cannot be mirrored faithfully is an error, never a silent drop: an
+owner missing from the team map, an owner-less line (GitLab cannot un-own a path
+that an earlier line owns), or non-CODEOWNERS syntax.
 
 `members` compares GitHub teams with the direct members of the mapped GitLab
-groups (only direct members count as code owners on GitLab). GitHub logins are
-mapped through the organization's verified NVIDIA email: the GitLab username is
-the local part of that email. By default extra GitLab members are allowed;
-`--strict` also reports them.
-
-The GitHub organization is taken from the team mentions in the map
-(`@nvidia-nemo/team` -> organization `nvidia-nemo`).
+groups (only direct members count as code owners on GitLab). GitHub logins map
+through the organization's verified NVIDIA email: the GitLab username is the
+local part of that email. A member without such an email is reported, not
+skipped. Extra GitLab members are allowed unless `--strict` is given.
 """
 
 from __future__ import annotations
@@ -40,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from codeowners_suggestions import parse_codeowners  # noqa: E402
 
 HEADER = "# GENERATED from .github/CODEOWNERS by codeowners_to_gitlab.py -- do not edit by hand.\n"
+EMAIL_DOMAIN = "@nvidia.com"
 
 
 def gitlab_patterns(pattern: str) -> list[str]:
@@ -48,24 +48,28 @@ def gitlab_patterns(pattern: str) -> list[str]:
     GitLab matches with Ruby ``File.fnmatch(FNM_PATHNAME | FNM_DOTMATCH)`` after
     normalising: no leading ``/`` prepends ``/**/``, a trailing ``/`` appends
     ``**/*``, and ``*`` never crosses ``/``. That equals GitHub's gitignore-style
-    matching except in two places handled here:
+    matching except where handled here:
 
+    - a pattern with a slash inside is anchored to the root on GitHub but not on
+      GitLab, so a leading ``/`` is added;
     - a pattern that may name a directory without a trailing ``/`` (``/src``,
-      ``/benchmarks/larp*``) owns the directory's contents on GitHub but not on
-      GitLab, so a ``pattern/`` companion line is added;
+      ``/.github``, ``/benchmarks/larp*``) owns the directory's contents on GitHub
+      but not on GitLab, so a ``pattern/`` companion line is added. A last segment
+      with an extension and no wildcard (``/uv.lock``, ``*.py``) is a file;
     - a trailing ``/**`` recurses on GitHub but matches one level on GitLab, so
       it is rewritten to the directory form.
     """
     if pattern.startswith("!") or "[" in pattern or "]" in pattern:
         raise ValueError(f"pattern {pattern!r}: negation and character classes are not CODEOWNERS syntax")
+    if "/" in pattern.rstrip("/") and not pattern.startswith(("/", "**")):
+        pattern = "/" + pattern
     if pattern == "*" or pattern.endswith(("/", "/*")):
         return [pattern]
     if pattern.endswith("/**"):
         return [pattern[:-2]]
     last = pattern.rsplit("/", 1)[-1]
-    if "*" in last or "." not in last:
-        return [pattern, pattern + "/"]
-    return [pattern]
+    file_like = "." in last[1:] and "*" not in last
+    return [pattern] if file_like else [pattern, pattern + "/"]
 
 
 def _owners(rule: dict) -> list[str]:
@@ -87,24 +91,27 @@ def translate(github_text: str, team_map: dict[str, str], *, include_suggested: 
         include_suggested: Emit ``# suggest:`` lines as an optional GitLab section.
 
     Raises:
-        ValueError: An owner has no mapping or a pattern is not CODEOWNERS syntax.
+        ValueError: An owner has no mapping, a line has no owners, or a pattern
+            is not CODEOWNERS syntax.
     """
     parsed = parse_codeowners(github_text)
     mapping = {github.casefold(): gitlab for github, gitlab in team_map.items()}
     kinds = ["enforced_rules"] + (["suggest_rules"] if include_suggested else [])
-    rules = [(kind, rule) for kind in kinds for rule in parsed[kind]]
-    unknown = sorted({owner for _, rule in rules for owner in _owners(rule) if owner not in mapping})
+    rules = [(kind, rule, _owners(rule)) for kind in kinds for rule in parsed[kind]]
+    unowned = [rule["pattern"] for _, rule, owners in rules if not owners]
+    if unowned:
+        raise ValueError(f"lines without owners cannot be mirrored (GitLab cannot un-own a path): {' '.join(unowned)}")
+    unknown = sorted({owner for _, _, owners in rules for owner in owners if owner not in mapping})
     if unknown:
         raise ValueError(f"owners without a GitLab mapping: {' '.join(unknown)}")
 
     def lines(kind: str) -> list[str]:
-        out = []
-        for current, rule in rules:
-            if current != kind or not _owners(rule):
-                continue  # an owner-less line un-owns its files on GitHub; GitLab needs no line for that
-            owners = " ".join(mapping[owner] for owner in _owners(rule))
-            out += [f"{pattern} {owners}" for pattern in gitlab_patterns(rule["pattern"])]
-        return out
+        return [
+            f"{pattern} {' '.join(mapping[owner] for owner in owners)}"
+            for current, rule, owners in rules
+            if current == kind
+            for pattern in gitlab_patterns(rule["pattern"])
+        ]
 
     body = [HEADER.rstrip("\n")] + lines("enforced_rules")
     if include_suggested and parsed["suggest_rules"]:
@@ -124,7 +131,7 @@ def check(github_text: str, team_map: dict[str, str], gitlab_text: str, **option
 
 def membership_problems(
     team_map: dict[str, str],
-    github_members: Callable[[str], set[str]],
+    github_members: Callable[[str], tuple[set[str], list[str]]],
     gitlab_members: Callable[[str], set[str]],
     *,
     strict: bool = False,
@@ -133,56 +140,87 @@ def membership_problems(
 
     Args:
         team_map: GitHub mention -> GitLab mention; only ``@org/team`` entries are teams.
-        github_members: Team mention -> GitLab usernames of its members (already identity-mapped).
+        github_members: Team mention -> (GitLab usernames of its members, problems
+            for members that could not be mapped).
         gitlab_members: Group mention -> usernames of the group's direct members.
         strict: Also report GitLab members who are not on the GitHub team.
 
     Returns:
-        One line per problem, sorted; empty when the groups satisfy the policy.
+        One line per problem, grouped by team; empty when the groups satisfy the policy.
     """
     problems = []
     for team, group in sorted(team_map.items()):
         if "/" not in team:
             continue
-        expected, actual = github_members(team), gitlab_members(group)
+        expected, unmapped = github_members(team)
+        actual = {user.casefold() for user in gitlab_members(group)}
+        expected = {user.casefold() for user in expected}
+        problems += [f"{group}: {problem}" for problem in unmapped]
         problems += [f"{group}: missing {user} (on {team})" for user in sorted(expected - actual)]
         if strict:
             problems += [f"{group}: extra {user} (not on {team})" for user in sorted(actual - expected)]
     return problems
 
 
-def _run(command: list[str]) -> str:
-    result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+def _run(command: list[str]) -> list:
+    """Run a provider CLI and decode its JSON output, flattening paginated pages."""
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"timed out: {' '.join(command)}") from None
     if result.returncode:
-        raise RuntimeError(f"{command[0]} {command[2] if len(command) > 2 else ''} failed (exit {result.returncode})")
-    return result.stdout
+        raise RuntimeError(f"failed (exit {result.returncode}): {' '.join(command)}\n{result.stderr.strip()}")
+    decoder, remaining, pages = json.JSONDecoder(), result.stdout.strip(), []
+    while remaining:
+        value, offset = decoder.raw_decode(remaining)
+        pages.append(value)
+        remaining = remaining[offset:].lstrip()
+    return [item for page in pages for item in (page if isinstance(page, list) else [page])]
 
 
-def github_team_usernames(team: str) -> set[str]:
-    """GitLab usernames for a GitHub team: each member's verified NVIDIA email, local part."""
+def github_team_usernames(team: str) -> tuple[set[str], list[str]]:
+    """GitLab usernames for a GitHub team, via each member's verified NVIDIA email."""
     organization, slug = team.removeprefix("@").split("/", 1)
-    members = json.loads(_run(["gh", "api", "--paginate", f"orgs/{organization}/teams/{slug}/members?per_page=100"]))
-    usernames = set()
+    members = _run(["gh", "api", "--paginate", f"orgs/{organization}/teams/{slug}/members?per_page=100"])
+    usernames, problems = set(), []
     for member in members:
-        query = '{ user(login: "%s") { organizationVerifiedDomainEmails(login: "%s") } }' % (
-            member["login"],
-            organization,
+        login = member["login"]
+        query = json.dumps(
+            {
+                "query": "query($l:String!,$o:String!){user(login:$l){organizationVerifiedDomainEmails(login:$o)}}",
+                "variables": {"l": login, "o": organization},
+            }
         )
-        data = json.loads(_run(["gh", "api", "graphql", "-f", f"query={query}"]))
-        emails = [e.lower() for e in (data["data"]["user"] or {}).get("organizationVerifiedDomainEmails", [])]
-        for email in emails:
-            if email.endswith("@nvidia.com"):
-                usernames.add(email.split("@", 1)[0])
-                break
-    return usernames
+        (data,) = _graphql(query)
+        emails = [
+            e.lower()
+            for e in ((data.get("data") or {}).get("user") or {}).get("organizationVerifiedDomainEmails") or []
+        ]
+        nvidia = [e for e in emails if e.endswith(EMAIL_DOMAIN)]
+        if nvidia:
+            usernames.add(nvidia[0].split("@", 1)[0])
+        else:
+            problems.append(f"cannot map GitHub login {login} (no verified {EMAIL_DOMAIN} email)")
+    return usernames, problems
+
+
+def _graphql(payload: str) -> list:
+    """POST one GraphQL request through gh; separate so tests can stub it."""
+    try:
+        result = subprocess.run(
+            ["gh", "api", "graphql", "--input", "-"], input=payload, capture_output=True, text=True, timeout=120
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("timed out: gh api graphql") from None
+    if result.returncode:
+        raise RuntimeError(f"failed (exit {result.returncode}): gh api graphql\n{result.stderr.strip()}")
+    return [json.loads(result.stdout)]
 
 
 def gitlab_group_usernames(group: str, hostname: str) -> set[str]:
     """Direct members of a GitLab group, by full path mention."""
     path = group.removeprefix("@").replace("/", "%2F")
-    members = json.loads(
-        _run(["glab", "api", "--hostname", hostname, "--paginate", f"groups/{path}/members?per_page=100"])
-    )
+    members = _run(["glab", "api", "--hostname", hostname, "--paginate", f"groups/{path}/members?per_page=100"])
     return {member["username"] for member in members if member.get("state", "active") == "active"}
 
 
@@ -205,24 +243,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    team_map = json.loads(args.team_map.read_text(encoding="utf-8"))
-    if args.command == "members":
-        problems = membership_problems(
-            team_map,
-            github_team_usernames,
-            lambda group: gitlab_group_usernames(group, args.gitlab_host),
-            strict=args.strict,
-        )
-        print("\n".join(problems) if problems else "GitLab groups contain every GitHub team member")
-        return 1 if problems else 0
-    github_text = args.github_file.read_text(encoding="utf-8")
-    options = {"include_suggested": args.include_suggested}
     try:
+        team_map = json.loads(args.team_map.read_text(encoding="utf-8"))
+        if args.command == "members":
+            problems = membership_problems(
+                team_map,
+                github_team_usernames,
+                lambda group: gitlab_group_usernames(group, args.gitlab_host),
+                strict=args.strict,
+            )
+            print("\n".join(problems) if problems else "GitLab groups contain every GitHub team member")
+            return 1 if problems else 0
+        github_text = args.github_file.read_text(encoding="utf-8")
+        options = {"include_suggested": args.include_suggested}
         if args.command == "generate":
             sys.stdout.write(translate(github_text, team_map, **options))
             return 0
         diff = check(github_text, team_map, args.gitlab_file.read_text(encoding="utf-8"), **options)
-    except ValueError as error:
+    except (OSError, ValueError, RuntimeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
     if diff:

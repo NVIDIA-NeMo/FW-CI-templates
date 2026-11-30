@@ -4,7 +4,7 @@ name: Verify protected reviewer context
 description: Bind the privileged caller to its default branch and the current pull request
 inputs:
   operation:
-    description: reviewers or membership
+    description: reviewers, reviewer-handoff or membership
     required: true
   pr-number:
     description: PR chosen by a manual reviewer dispatch
@@ -16,6 +16,9 @@ outputs:
   pr-info:
     description: Verified PR metadata for reviewer selection
     value: ${{ steps.verify.outputs.pr-info }}
+  protected-handoff:
+    description: Whether this manual run or exact approved mirror delegates reviewer requests to the default branch
+    value: ${{ steps.verify.outputs.protected-handoff }}
 runs:
   using: composite
   steps:

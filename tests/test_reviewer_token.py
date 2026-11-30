@@ -10,9 +10,9 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERIFY = run_path(str(ROOT / ".github/actions/verify-review-context/verify.py"))[
-    "verified_context"
-]
+VERIFIER = run_path(str(ROOT / ".github/actions/verify-review-context/verify.py"))
+VERIFY = VERIFIER["verified_context"]
+HANDOFF = VERIFIER["protected_handoff"]
 SHA = "a" * 40
 BASE = "b" * 40
 
@@ -128,6 +128,94 @@ def test_manual_dispatch_uses_live_pr_and_preserves_draft_filter():
     env["EXPECTED_HEAD"] = SHA
     with pytest.raises(ValueError):
         VERIFY(env, event, api.__getitem__)
+
+
+@pytest.mark.parametrize(
+    ("events", "protected", "callee", "expected"),
+    [
+        ({"workflow_run": {}}, True, "_suggest_reviewers.yml@" + SHA, True),
+        (
+            {"workflow_run": {}, "workflow_dispatch": {}},
+            True,
+            "_suggest_reviewers.yml@" + SHA,
+            True,
+        ),
+        (
+            {"push": {}},
+            False,
+            "_suggest_reviewers.yml@b0a3760374f50b3d6a7d5f8629e826dddca3b931",
+            False,
+        ),
+        (
+            {"workflow_run": {}, "push": {}},
+            True,
+            "_suggest_reviewers.yml@" + SHA,
+            False,
+        ),
+        ({"workflow_run": {}}, True, "_suggest_reviewers.yml@main", False),
+        ({"workflow_run": {}}, True, "_community_label.yml@" + SHA, False),
+        ({"workflow_run": {}}, False, "_suggest_reviewers.yml@" + SHA, False),
+        ({"workflow_run": {}}, "true", "_suggest_reviewers.yml@" + SHA, False),
+        ({}, False, "", False),
+    ],
+)
+def test_mirror_routes_only_the_declared_protected_writer(
+    events, protected, callee, expected
+):
+    """Leave absent, legacy and overlapping push declarations to their existing writers."""
+    env, event, api = context()
+    env["OPERATION"] = "reviewer-handoff"
+    event["workflow_run"]["run_attempt"] = 1
+    info = VERIFY(env, event, api.__getitem__)
+    document = {
+        "on": events,
+        "jobs": {
+            "suggest-reviewers": {
+                "uses": "NVIDIA-NeMo/FW-CI-templates/.github/workflows/" + callee,
+                "with": {"protected-pr-app": protected},
+            }
+        },
+    }
+    sources = {("sample/Gym", SHA): yaml.safe_dump(document) if events else ""}
+    assert HANDOFF(env, event, info, lambda repo, sha: sources[repo, sha]) is expected
+
+
+def test_handoff_does_not_consult_manual_pr_workflow_or_source_ci_rerun():
+    """Keep the manual command independent of the PR's workflow and omit source CI reruns."""
+    env, event, api = context()
+    env.update(
+        OPERATION="reviewer-handoff",
+        GITHUB_EVENT_NAME="workflow_dispatch",
+        PR_NUMBER="2",
+    )
+    info = VERIFY(env, event, api.__getitem__)
+    assert HANDOFF(
+        env, event, info, lambda *_: pytest.fail("Unexpected PR workflow read")
+    )
+    env.update(GITHUB_EVENT_NAME="workflow_run", PR_NUMBER="")
+    event["workflow_run"]["run_attempt"] = 2
+    with pytest.raises(ValueError, match="first CI request"):
+        HANDOFF(env, event, info, lambda *_: pytest.fail("Unexpected PR workflow read"))
+
+
+@pytest.mark.parametrize(
+    "flag", ["yes", "on", "'true'", "!!str true", "false\n      protected-pr-app: true"]
+)
+def test_handoff_requires_literal_unambiguous_opt_in(flag):
+    """Only one unquoted boolean true enables the protected writer."""
+    env, event, api = context()
+    env["OPERATION"] = "reviewer-handoff"
+    event["workflow_run"]["run_attempt"] = 1
+    info = VERIFY(env, event, api.__getitem__)
+    workflow = f"""on:
+  workflow_run:
+jobs:
+  suggest-reviewers:
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml@{SHA}
+    with:
+      protected-pr-app: {flag}
+"""
+    assert not HANDOFF(env, event, info, lambda *_: workflow)
 
 
 @pytest.mark.parametrize("trigger", ["schedule", "workflow_dispatch"])

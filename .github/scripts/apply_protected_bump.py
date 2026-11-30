@@ -1,0 +1,301 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Apply a verified release edit as a linear commit and confirm its GitHub PR."""
+
+import json
+import os
+import subprocess
+import uuid
+from pathlib import Path
+from typing import NamedTuple
+
+
+class BumpPR(NamedTuple):
+    """Identify the immutable topic, version commit and authorized target tip."""
+
+    tip: str
+    commit: str
+    branch: str
+    number: int
+
+
+def git(*args: str) -> str:
+    """Return output from Git in the caller repository."""
+    return subprocess.check_output(["git", *args], text=True).strip()
+
+
+def ancestor(older: str, newer: str) -> bool:
+    """Check reachability and raise on errors distinct from a missing ancestor."""
+    result = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", older, newer], check=False
+    )
+    if result.returncode not in (0, 1):
+        result.check_returncode()
+    return result.returncode == 0
+
+
+def equal_paths(left: str, right: str, paths: list[str]) -> bool:
+    """Compare Git tree entries, including exact blob IDs and executable modes."""
+    result = subprocess.run(
+        [
+            "git",
+            "diff",
+            "--quiet",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+            left,
+            right,
+            "--",
+            *paths,
+        ],
+        check=False,
+    )
+    if result.returncode not in (0, 1):
+        result.check_returncode()
+    return result.returncode == 0
+
+
+def fetch_tip(target: str) -> str:
+    """Read the current tip of the exact authorized branch."""
+    git("fetch", "--no-tags", "origin", f"refs/heads/{target}")
+    return git("rev-parse", "FETCH_HEAD")
+
+
+def linear_candidate(tip: str, bump: str, paths: list[str]) -> str:
+    """Keep the selected bump bytes and all other files from the fresh target."""
+    source = git("rev-parse", f"{bump}^")
+    if not ancestor(source, tip):
+        raise ValueError("The release commit is no longer on the target branch.")
+    selected = [f":(top,literal){path}" for path in paths]
+    if not equal_paths(source, tip, selected):
+        raise ValueError(
+            "The target changed a version path since the selected release."
+        )
+    if tip == source:
+        return bump
+    tree = git("merge-tree", "--write-tree", tip, bump)
+    excluded = [f":(top,exclude,literal){path}" for path in paths]
+    if not equal_paths(bump, tree, selected) or not equal_paths(
+        tip, tree, [".", *excluded]
+    ):
+        raise ValueError(
+            "The merge does not contain exactly the generated version edit."
+        )
+    message = subprocess.check_output(["git", "show", "-s", "--format=%B", bump])
+    commit = subprocess.check_output(
+        ["git", "commit-tree", tree, "-p", tip], input=message
+    )
+    return commit.decode("ascii").strip()
+
+
+def read_pr(pr: BumpPR, repository: str, target: str) -> dict:
+    """Require the numbered PR to match this run's immutable head, base and repository."""
+    info = json.loads(
+        subprocess.check_output(["gh", "api", f"repos/{repository}/pulls/{pr.number}"])
+    )
+    repository_id = int(os.environ["GITHUB_REPOSITORY_ID"])
+    if (
+        info["number"] != pr.number
+        or (info["base"]["repo"] or {}).get("id") != repository_id
+        or (info["head"]["repo"] or {}).get("id") != repository_id
+        or info["base"]["ref"] != target
+        or info["head"]["ref"] != pr.branch
+        or info["head"]["sha"] != pr.commit
+    ):
+        raise ValueError(
+            "The bump PR no longer matches its authorized repository, branches or head."
+        )
+    return info
+
+
+def open_pr(tip: str, commit: str, repository: str, target: str) -> BumpPR:
+    """Create a unique immutable topic and open its version bump PR."""
+    branch = f"deploy-release/{uuid.uuid4()}"
+    ref = f"refs/heads/{branch}"
+    git("push", f"--force-with-lease={ref}:", "origin", f"{commit}:{ref}")
+    create = subprocess.run(
+        [
+            "gh",
+            "pr",
+            "create",
+            "--repo",
+            repository,
+            "--base",
+            target,
+            "--head",
+            branch,
+            "--title",
+            os.environ["BUMP_TITLE"],
+            "--body",
+            os.environ["BUMP_BODY"],
+        ],
+        text=True,
+        stdout=subprocess.PIPE,
+        check=False,
+    )
+    url = create.stdout.strip()
+    if create.returncode or not url.rpartition("/")[2].isdigit():
+        print(
+            f"Checking the PR for the created scratch ref {repository}:{branch} at {commit}.",
+            flush=True,
+        )
+        matches = json.loads(
+            subprocess.check_output(
+                [
+                    "gh",
+                    "pr",
+                    "list",
+                    "--repo",
+                    repository,
+                    "--state",
+                    "open",
+                    "--base",
+                    target,
+                    "--head",
+                    branch,
+                    "--json",
+                    "number,url",
+                ]
+            )
+        )
+        if len(matches) != 1:
+            raise ValueError(
+                f"Could not verify a unique bump PR; retained {repository}:{branch} at {commit}."
+            )
+        number, url = matches[0]["number"], matches[0]["url"]
+    else:
+        number = int(url.rpartition("/")[2])
+    pr = BumpPR(tip, commit, branch, number)
+    with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+        print(f"Version bump pull request: {url}", file=summary)
+    return pr
+
+
+def cleanup_topic(pr: BumpPR, repository: str, target: str) -> None:
+    """Attempt historical scratch cleanup only at the exact run-owned ref and OID."""
+    try:
+        read_pr(pr, repository, target)
+        ref = f"refs/heads/{pr.branch}"
+        git("push", f"--force-with-lease={ref}:{pr.commit}", "origin", f":{ref}")
+    except (subprocess.CalledProcessError, KeyError, ValueError) as exc:
+        print(f"::warning::Could not remove {pr.branch}: {exc}", flush=True)
+
+
+def close_superseded(pr: BumpPR, repository: str, target: str) -> None:
+    """Close the old attempt only after validating its native PR and identity."""
+    info = read_pr(pr, repository, target)
+    if info["state"] != "open" or info["merged"]:
+        raise ValueError("The superseded bump PR is no longer open.")
+    subprocess.run(
+        [
+            "gh",
+            "api",
+            "--method",
+            "PATCH",
+            f"repos/{repository}/pulls/{pr.number}",
+            "-f",
+            "state=closed",
+            "--silent",
+        ],
+        check=True,
+    )
+    info = read_pr(pr, repository, target)
+    if info["state"] != "closed" or info["merged"]:
+        raise ValueError(
+            "GitHub did not confirm the closure of the superseded bump PR."
+        )
+    cleanup_topic(pr, repository, target)
+
+
+def confirm_landed(
+    pr: BumpPR, repository: str, target: str, bump: str, paths: list[str]
+) -> None:
+    """Wait for native merged status and verify the published version bytes on the target."""
+    for attempt in range(30):
+        info = read_pr(pr, repository, target)
+        if info["merged"]:
+            if info["state"] != "closed" or info["merge_commit_sha"] != pr.commit:
+                raise ValueError("GitHub recorded a different version bump merge.")
+            tip = fetch_tip(target)
+            selected = [f":(top,literal){path}" for path in paths]
+            if not ancestor(pr.commit, tip) or not equal_paths(bump, tip, selected):
+                raise ValueError(
+                    "The target no longer contains the expected version bump."
+                )
+            return
+        if info["state"] != "open":
+            raise ValueError("The bump PR closed without merging.")
+        if attempt < 29:
+            subprocess.run(["sleep", "2"], check=True)
+    raise ValueError("GitHub did not confirm the version bump PR was merged.")
+
+
+def main() -> None:
+    """Retry target movement under an explicit lease, reusing the PR for a stable tip."""
+    bump, target = os.environ["BUMP_COMMIT"], os.environ["VERSION_BUMP_BRANCH"]
+    repository = os.environ["GITHUB_REPOSITORY"]
+    names = subprocess.check_output(
+        ["git", "diff", "--no-renames", "--name-only", "-z", f"{bump}^", bump]
+    )
+    paths = [os.fsdecode(name) for name in names.split(b"\0") if name]
+    if not paths:
+        raise ValueError("The verified version bump is empty.")
+    ref = f"refs/heads/{target}"
+    pr = None
+    try:
+        for attempt in range(1, 4):
+            tip = fetch_tip(target)
+            if pr is not None and ancestor(pr.commit, tip):
+                confirm_landed(pr, repository, target, bump, paths)
+                return
+            if pr is None or tip != pr.tip:
+                candidate = linear_candidate(tip, bump, paths)
+                if pr is not None:
+                    if not ancestor(pr.tip, tip):
+                        raise ValueError(
+                            "The target history was rewritten after the previous bump attempt."
+                        )
+                    close_superseded(pr, repository, target)
+                    pr = None
+                pr = open_pr(tip, candidate, repository, target)
+            info = read_pr(pr, repository, target)
+            if info["state"] != "open" or info["merged"]:
+                raise ValueError(
+                    "The version bump PR is no longer open for this attempt."
+                )
+            if git("show", "-s", "--format=%P", pr.commit) != tip:
+                raise ValueError(
+                    "The candidate is not a linear child of the verified tip."
+                )
+            result = subprocess.run(
+                [
+                    "git",
+                    "push",
+                    f"--force-with-lease={ref}:{tip}",
+                    "origin",
+                    f"{pr.commit}:{ref}",
+                ],
+                check=False,
+            )
+            if result.returncode == 0:
+                print(
+                    f"Git push to {target} succeeded on attempt {attempt}", flush=True
+                )
+                confirm_landed(pr, repository, target, bump, paths)
+                return
+            print(f"Git push to {target} failed on attempt {attempt}", flush=True)
+            if attempt < 3:
+                subprocess.run(["sleep", "2"], check=True)
+        if pr is not None and ancestor(pr.commit, fetch_tip(target)):
+            confirm_landed(pr, repository, target, bump, paths)
+            return
+        raise ValueError(f"Git push to {target} failed after 3 attempts.")
+    finally:
+        if pr is not None:
+            cleanup_topic(pr, repository, target)
+
+
+if __name__ == "__main__":
+    main()

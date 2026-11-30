@@ -478,6 +478,7 @@ jobs:
             test "$(git rev-parse HEAD^)" = "$RELEASE_SHA"
             test "$(git rev-parse 'HEAD^{tree}')" = "$bump_tree"
             printf 'BUMP_COMMIT=%s\n' "$(git rev-parse HEAD)" | tee -a "$GITHUB_ENV"
+            exit 0
           fi
           git push -u origin "$TMP_BRANCH"
           echo "TMP_BRANCH=$TMP_BRANCH" | tee -a "$GITHUB_ENV"
@@ -492,76 +493,64 @@ jobs:
           echo "PR_NUMBER=$PR_NUMBER" | tee -a "$GITHUB_ENV"
           echo "Version bump pull request: $PR_URL" | tee -a "$GITHUB_STEP_SUMMARY"
 
+      - name: Check out the protected bump implementation
+        if: env.IS_INERT == 'false' && inputs.merge-protected-bump
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: release-automation
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Apply protected version bump
+        if: env.IS_INERT == 'false' && inputs.merge-protected-bump
+        env:
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          BUMP_TITLE: "beep boop 🤖: Bumping ${{ inputs.library-name }} to v${{ steps.bump.outputs.next-version }}"
+          BUMP_BODY: "This is an automated PR to bump ${{ inputs.library-name }} to v${{ steps.bump.outputs.next-version }}."
+        run: |
+          cd -- "$GITHUB_RUN_ID"
+          python3 -I "$GITHUB_WORKSPACE/release-automation/.github/scripts/apply_protected_bump.py"
+
       - name: Merge deploy-release branch into target
-        if: env.IS_INERT == 'false' && env.AUTO_MERGE_BUMP == 'true'
+        if: env.IS_INERT == 'false' && inputs.release-environment == ''
         env:
           GH_TOKEN: ${{ steps.release-token.outputs.token || steps.app-token.outputs.token }}
-          VERIFY_BUMP: ${{ inputs.merge-protected-bump }}
         run: |
           cd -- "$GITHUB_RUN_ID"
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          fetch_ref="$VERSION_BUMP_BRANCH"
-          bump_ref="$TMP_BRANCH"
-          if [[ "$VERIFY_BUMP" == true ]]; then
-            bump_ref="${BUMP_COMMIT:?Missing generated version commit}"
-            fetch_ref="refs/heads/$VERSION_BUMP_BRANCH"
-            git diff --no-renames --name-only -z "$BUMP_COMMIT^" "$BUMP_COMMIT" > "$RUNNER_TEMP/bump-commit-paths"
-            excluded_paths=()
-            while IFS= read -r -d '' path; do
-              excluded_paths+=(":(top,exclude,literal)$path")
-            done < "$RUNNER_TEMP/bump-commit-paths"
-            test "${#excluded_paths[@]}" -gt 0
-          fi
+          # Direct git push to the protected version-bump-branch. The source rule
+          # has `isAdminEnforced=false` (asserted in inert mode by `Validate
+          # release config`), so the bot bypasses required checks and approving-
+          # review counts as a repo admin.
+          git fetch origin "$VERSION_BUMP_BRANCH"
+          git checkout "$VERSION_BUMP_BRANCH"
+          git merge "$TMP_BRANCH"
 
           for attempt in {1..3}; do
-            git fetch origin "$fetch_ref"
-            if [[ "$VERIFY_BUMP" == true ]]; then
-              target_tip=$(git rev-parse FETCH_HEAD)
-              if ! git merge-base --is-ancestor "$BUMP_COMMIT^" "$target_tip"; then
-                echo "::error::The release commit is no longer on the target branch."
-                exit 1
-              fi
-              git checkout -B "$VERSION_BUMP_BRANCH" "$target_tip"
-            elif [[ $attempt == 1 ]]; then
-              git checkout "$VERSION_BUMP_BRANCH"
-            else
-              git reset --hard "origin/$VERSION_BUMP_BRANCH"
-            fi
-            git merge "$bump_ref"
-            push_args=(origin "$VERSION_BUMP_BRANCH")
-            if [[ "$VERIFY_BUMP" == true ]]; then
-              candidate=$(git rev-parse HEAD)
-              git merge-base --is-ancestor "$target_tip" "$candidate"
-              git merge-base --is-ancestor "$BUMP_COMMIT" "$candidate"
-              if ! git diff --quiet --no-renames "$target_tip" "$candidate" -- . "${excluded_paths[@]}"; then
-                echo "::error::The target merge changes paths outside the generated version bump."
-                exit 1
-              fi
-              push_args=(--force-with-lease="$fetch_ref:$target_tip" origin "$candidate:$fetch_ref")
-            fi
-            if git push "${push_args[@]}"; then
+            if git push origin "$VERSION_BUMP_BRANCH"; then
               echo "Git push to $VERSION_BUMP_BRANCH succeeded on attempt $attempt"
               break
             else
               echo "Git push to $VERSION_BUMP_BRANCH failed on attempt $attempt"
               if [[ $attempt -lt 3 ]]; then
                 sleep $((RANDOM % 3 + 1))
+                git fetch origin "$VERSION_BUMP_BRANCH"
+                git reset --hard "origin/$VERSION_BUMP_BRANCH"
+                git merge "$TMP_BRANCH"
               else
                 echo "Git push to $VERSION_BUMP_BRANCH failed after 3 attempts"
                 exit 1
               fi
             fi
           done
-          if [[ "$VERIFY_BUMP" == true ]]; then
-            git fetch --no-tags origin "refs/heads/$VERSION_BUMP_BRANCH"
-            git merge-base --is-ancestor "$candidate" FETCH_HEAD
-          fi
 
       - name: Delete temporary branch
-        if: always() && env.IS_INERT == 'false' && env.AUTO_MERGE_BUMP == 'true'
+        if: always() && env.IS_INERT == 'false' && inputs.release-environment == ''
         env:
           GH_TOKEN: ${{ steps.release-token.outputs.token || steps.app-token.outputs.token }}
         run: |

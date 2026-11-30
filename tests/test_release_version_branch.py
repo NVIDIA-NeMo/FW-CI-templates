@@ -2,8 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the protected version bump shell steps against real local Git remotes."""
 
+import argparse
+import json
 import os
+import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +15,7 @@ from pathlib import Path
 import yaml
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/_release_bump.yml"
+APPLY = WORKFLOW.parents[1] / "scripts/apply_protected_bump.py"
 PACKAGE_INFO = "example/package_info.py"
 RELEASE_NOTE = "release-note"
 VERSION = 'MAJOR = 0\nMINOR = 8\nPATCH = 0\nPRE_RELEASE = ""\n'
@@ -24,6 +29,122 @@ def executable(path, script):
     """Install a local test command or Git hook."""
     path.write_text("#!/bin/bash\nset -euo pipefail\n" + script)
     path.chmod(0o755)
+
+
+def pull_request_api():
+    """Model native PR records independently from commit construction using real Git refs."""
+    env = os.environ
+    state_path = Path(env["PULL_STATE"])
+    records = json.loads(state_path.read_text())
+    remote = env["PUSH_REMOTE"]
+    target = env["VERSION_BUMP_BRANCH"]
+    repository = {"id": int(env["GITHUB_REPOSITORY_ID"])}
+    args = sys.argv[1:]
+    if args[:2] == ["pr", "create"]:
+        parser = argparse.ArgumentParser()
+        for field in ("repo", "base", "head", "title", "body"):
+            parser.add_argument("--" + field, required=True)
+        create = parser.parse_args(args[2:])
+        assert (create.repo, create.base, create.title, create.body) == (
+            env["GITHUB_REPOSITORY"],
+            target,
+            env["BUMP_TITLE"],
+            env["BUMP_BODY"],
+        )
+        assert create.head.startswith("deploy-release/")
+        if env.get("REJECT_PR_CREATE") == "true":
+            sys.exit(1)
+        oid = subprocess.check_output(
+            ["git", "-C", remote, "rev-parse", "refs/heads/" + create.head], text=True
+        ).strip()
+        number = len(records) + 17
+        pr = {
+            "number": number,
+            "state": "open",
+            "merged": False,
+            "merge_commit_sha": None,
+            "base": {"ref": target, "repo": repository},
+            "head": {"ref": create.head, "sha": oid, "repo": repository},
+        }
+        records.append(pr)
+        if env.get("LOSE_PR_RESPONSE") == "true":
+            state_path.write_text(json.dumps(records))
+            sys.exit(1)
+        print(f"https://example.invalid/pull/{number}")
+    elif args[:2] == ["pr", "list"]:
+        owner, state, base, head, fields = (
+            args[args.index(key) + 1]
+            for key in ("--repo", "--state", "--base", "--head", "--json")
+        )
+        assert (owner, state, base, fields) == (
+            env["GITHUB_REPOSITORY"],
+            "open",
+            target,
+            "number,url",
+        )
+        print(
+            json.dumps(
+                [
+                    {
+                        "number": pr["number"],
+                        "url": f"https://example.invalid/pull/{pr['number']}",
+                    }
+                    for pr in records
+                    if pr["head"]["ref"] == head
+                    and pr["base"]["ref"] == base
+                    and pr["state"] == state
+                ]
+            )
+        )
+    else:
+        parser = argparse.ArgumentParser()
+        parser.add_argument("api", choices=["api"])
+        parser.add_argument("endpoint")
+        parser.add_argument("--method", "-X", default="GET")
+        parser.add_argument("-f", default="")
+        parser.add_argument("--silent", action="store_true")
+        call = parser.parse_args(args)
+        number = int(call.endpoint.split("/")[-1])
+        assert call.endpoint == f"repos/{env['GITHUB_REPOSITORY']}/pulls/{number}"
+        pr = records[number - 17]
+        if call.method == "PATCH":
+            assert (
+                call.f == "state=closed" and pr["state"] == "open" and not pr["merged"]
+            )
+            pr["state"] = "closed"
+        else:
+            assert call.method == "GET"
+            candidate = pr["head"]["sha"]
+            ancestor = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    remote,
+                    "merge-base",
+                    "--is-ancestor",
+                    candidate,
+                    "refs/heads/" + target,
+                ],
+                check=False,
+            )
+            if (
+                ancestor.returncode == 0
+                and pr["state"] == "open"
+                and env.get("WITHHOLD_MERGED") != "true"
+            ):
+                pr.update(state="closed", merged=True, merge_commit_sha=candidate)
+            if env.get("MISMATCH_RECEIPT") == "true" and pr["merged"]:
+                pr["merge_commit_sha"] = "0" * 40
+            if pr["merged"] and env.get("RECEIPT_SNAPSHOT"):
+                subprocess.run(
+                    ["git", "remote", "set-url", "origin", env["RECEIPT_SNAPSHOT"]],
+                    check=True,
+                )
+            response = dict(pr)
+            if env.get("FOREIGN_PR_HEAD") == "true":
+                response["head"] = pr["head"] | {"repo": {"id": repository["id"] + 1}}
+            print(json.dumps(response))
+    state_path.write_text(json.dumps(records))
 
 
 class ReleaseVersionBranchTests(unittest.TestCase):
@@ -50,13 +171,12 @@ class ReleaseVersionBranchTests(unittest.TestCase):
         executable(commands / "sleep", "[[ $# == 1 ]]\n")
         executable(
             commands / "gh",
-            """[[ $# == 12 && $1 == pr && $2 == create ]]
-[[ $3 == --repo && $4 == "$GITHUB_REPOSITORY" && $5 == --base && $6 == "$VERSION_BUMP_BRANCH" ]]
-[[ $7 == --head && $8 == deploy-release/* && $9 == --title && ${10} == "$BUMP_TITLE" ]]
-[[ ${11} == --body && ${12} == "$BUMP_BODY" ]]
-printf '%s\\n' 'https://example.invalid/pull/17'
-""",
+            "exec "
+            + shlex.join([sys.executable, str(Path(__file__).resolve())])
+            + ' "$@"\n',
         )
+        self.records = self.root / "pull-requests.json"
+        self.records.write_text("[]")
         self.env = {
             "PATH": os.pathsep.join([str(commands), os.environ["PATH"]]),
             "GIT_CONFIG_NOSYSTEM": "1",
@@ -71,6 +191,9 @@ printf '%s\\n' 'https://example.invalid/pull/17'
             "GITHUB_OUTPUT": str(self.root / "github-output"),
             "GITHUB_STEP_SUMMARY": str(self.root / "summary"),
             "GITHUB_REPOSITORY": "example/release",
+            "GITHUB_REPOSITORY_ID": "1234",
+            "PULL_STATE": str(self.records),
+            "PUSH_REMOTE": str(self.remote),
             "RUNNER_TEMP": str(self.root),
             "AUTO_MERGE_BUMP": "true",
             "VERIFY_BUMP": "true",
@@ -145,24 +268,26 @@ printf '%s\\n' 'https://example.invalid/pull/17'
         return source
 
     def prepare_bump(self, target):
-        """Create the version commit and verify the topic ref, PR and version outputs."""
+        """Create the verified local source commit before any PR or publication."""
         source = self.prepare_checkout(target)
         self.step("Create and push deployment branch")
         bump = self.env["BUMP_COMMIT"]
-        self.assertEqual(self.env["PR_NUMBER"], "17")
+        self.assertNotIn("PR_NUMBER", self.env)
+        self.assertEqual(json.loads(self.records.read_text()), [])
         self.assertEqual(
-            self.git(self.remote, "rev-parse", self.env["TMP_BRANCH"]), bump
+            self.git(self.remote, "for-each-ref", "--format=%(refname)"),
+            "refs/heads/" + target,
         )
-        self.assertEqual(self.git(self.remote, "rev-parse", f"{bump}^"), source)
+        self.assertEqual(self.git(self.runner, "rev-parse", f"{bump}^"), source)
         self.assertEqual(
-            self.git(self.remote, "show", "-s", "--format=%s", bump),
+            self.git(self.runner, "show", "-s", "--format=%s", bump),
             self.env["BUMP_TITLE"] + " [skip ci]",
         )
         self.assertEqual(
-            self.git(self.remote, "diff", "--name-only", source, bump), PACKAGE_INFO
+            self.git(self.runner, "diff", "--name-only", source, bump), PACKAGE_INFO
         )
         self.assertEqual(
-            self.git(self.remote, "show", f"{bump}:{PACKAGE_INFO}"),
+            self.git(self.runner, "show", f"{bump}:{PACKAGE_INFO}"),
             NEXT_VERSION.strip(),
         )
         self.assertEqual(
@@ -170,6 +295,53 @@ printf '%s\\n' 'https://example.invalid/pull/17'
             ["release-version=0.8.0", "next-version=0.8.1"],
         )
         return bump
+
+    def apply(self, *, succeeds=True):
+        """Run the trusted production helper from the package checkout in a clean environment."""
+        result = subprocess.run(
+            [sys.executable, "-I", str(APPLY)],
+            cwd=self.runner,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(
+            result.returncode == 0, succeeds, result.stdout + result.stderr
+        )
+        return result.stdout + result.stderr
+
+    def assert_receipt(self, target, parent, count=1):
+        """Verify the final single-parent commit, native pull record, summary and scratch cleanup."""
+        records = json.loads(self.records.read_text())
+        self.assertEqual(len(records), count)
+        landed = self.git(self.remote, "rev-parse", "refs/heads/" + target)
+        self.assertEqual(
+            self.git(self.remote, "show", "-s", "--format=%P", landed), parent
+        )
+        self.assertEqual(
+            self.git(self.remote, "show", f"{landed}:{PACKAGE_INFO}"),
+            NEXT_VERSION.strip(),
+        )
+        self.assertEqual(records[-1]["head"]["sha"], landed)
+        self.assertTrue(records[-1]["merged"])
+        self.assertEqual(records[-1]["merge_commit_sha"], landed)
+        self.assertEqual(records[-1]["state"], "closed")
+        self.assertEqual(
+            self.git(
+                self.remote,
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/heads/deploy-release",
+            ),
+            "",
+        )
+        self.assertIn(
+            f"Version bump pull request: https://example.invalid/pull/{records[-1]['number']}",
+            (self.root / "summary").read_text(),
+        )
+        return records
 
     def publish_writer_commit(self, filename, content, ref):
         """Push an independent update, optionally retaining it on a fixture-only ref."""
@@ -183,7 +355,6 @@ printf '%s\\n' 'https://example.invalid/pull/17'
         """Give receive-pack the advertised target and fetch it when the job retries."""
         snapshot = self.root / "published.git"
         target = self.env["VERSION_BUMP_BRANCH"]
-        topic = self.env["TMP_BRANCH"]
         self.git(self.root, "init", "--bare", "--initial-branch", target, str(snapshot))
         self.git(snapshot, "config", "receive.denyNonFastForwards", "true")
         self.git(
@@ -191,7 +362,6 @@ printf '%s\\n' 'https://example.invalid/pull/17'
             "push",
             str(snapshot),
             f"{advertised}:refs/heads/{target}",
-            f"refs/heads/{topic}:refs/heads/{topic}",
         )
         self.git(self.runner, "remote", "set-url", "--push", "origin", str(snapshot))
         if first_fetch_is_stale:
@@ -203,6 +373,7 @@ printf '%s\\n' 'https://example.invalid/pull/17'
         else:
             self.git(self.runner, "remote", "set-url", "origin", str(snapshot))
         self.remote = snapshot
+        self.env["PUSH_REMOTE"] = str(snapshot)
 
     def refuse_target_updates(self):
         """Record and reject any server-side update to the protected test destination."""
@@ -219,7 +390,15 @@ fi
         """Verify that Git rejected the candidate before the receiving hook saw it."""
         self.assertFalse((self.root / "unexpected-update").exists())
         self.assertEqual(self.git(self.remote, "rev-parse", RELEASE_BRANCH), oid)
-        self.assert_cleanup()
+        self.assertEqual(
+            self.git(
+                self.remote,
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/heads/deploy-release",
+            ),
+            "",
+        )
 
     def assert_cleanup(self):
         """Execute the always-run cleanup and verify it removes the exact temporary ref."""
@@ -233,10 +412,9 @@ fi
     def assert_fast_forward(self, target):
         """Verify that the target lands on the exact PR commit when nobody else pushes."""
         bump = self.prepare_bump(target)
-        self.step(MERGE)
+        self.apply()
         self.assertEqual(self.git(self.remote, "rev-parse", target), bump)
-        self.assert_cleanup()
-        self.assertEqual(self.git(self.remote, "rev-parse", target), bump)
+        self.assert_receipt(target, self.env["RELEASE_SHA"])
 
     def test_default_branch_fast_forward(self):
         """Publish the original bump commit to main."""
@@ -299,8 +477,8 @@ fi
         self.env["RELEASE_SHA"] = "0" * 40
         self.assert_create_refused()
 
-    def test_main_linear_history_rejects_divergent_merge(self):
-        """A non-force push still respects the destination's linear-history guard."""
+    def test_main_linear_history_accepts_bump_on_advanced_target(self):
+        """Apply only version files on a single parent even when main advanced first."""
         self.prepare_bump("main")
         main = self.publish_writer_commit("notes", "independent\n", "refs/heads/main")
         executable(
@@ -310,25 +488,76 @@ fi
 fi
 """,
         )
-        self.step(MERGE, succeeds=False)
-        self.assertEqual(self.git(self.remote, "rev-parse", "main"), main)
-        self.assert_cleanup()
+        self.apply()
+        self.assert_receipt("main", main)
+        self.assertEqual(self.git(self.remote, "show", "main:notes"), "independent")
+        finalize = yaml.safe_load(
+            WORKFLOW.with_name("_release_finalize.yml").read_text()
+        )["jobs"]["create-gh-release"]
+        pin_tag = next(
+            step["run"]
+            for step in finalize["steps"]
+            if step.get("name") == "Pin protected release tag"
+        )
+        subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", pin_tag],
+            cwd=self.runner,
+            env=self.env | {"TAG_PREFIX": "", "VERSION": "0.8.0"},
+            check=True,
+            capture_output=True,
+        )
+        self.assertEqual(
+            self.git(self.remote, "rev-parse", "refs/tags/v0.8.0"),
+            self.env["RELEASE_SHA"],
+        )
+        self.assertNotEqual(
+            self.git(self.remote, "rev-parse", "main"), self.env["RELEASE_SHA"]
+        )
+
+    def test_missing_create_response_recovers_one_native_pr(self):
+        """A lost creation response must not duplicate the immutable bump PR."""
+        self.prepare_bump(RELEASE_BRANCH)
+        self.env["LOSE_PR_RESPONSE"] = "true"
+        self.apply()
+        self.assert_receipt(RELEASE_BRANCH, self.env["RELEASE_SHA"])
+
+    def test_unconfirmed_creation_reports_the_retained_topic(self):
+        """Preserve the target and identify the scratch ref if GitHub created no PR."""
+        self.prepare_bump(RELEASE_BRANCH)
+        self.env["REJECT_PR_CREATE"] = "true"
+        output = self.apply(succeeds=False)
+        self.assertIn("Could not verify a unique bump PR", output)
+        self.assertEqual(json.loads(self.records.read_text()), [])
+        self.assertEqual(
+            self.git(self.remote, "rev-parse", RELEASE_BRANCH), self.env["RELEASE_SHA"]
+        )
+
+    def test_target_version_mode_change_fails_before_opening_pr(self):
+        """Git mode-only changes on generated paths must be preserved."""
+        self.prepare_bump(RELEASE_BRANCH)
+        version = self.writer / PACKAGE_INFO
+        version.chmod(0o755)
+        self.git(self.writer, "add", PACKAGE_INFO)
+        self.git(self.writer, "commit", "-m", "Change version file mode")
+        self.git(self.writer, "push", "origin", RELEASE_BRANCH)
+        output = self.apply(succeeds=False)
+        self.assertIn("The target changed a version path", output)
+        self.assertEqual(json.loads(self.records.read_text()), [])
 
     def test_concurrent_update_survives_retry(self):
-        """Advance the target after fetch and verify both real parents of the retry merge."""
+        """Rebuild on an independent advance and close only the prior immutable candidate PR."""
         bump = self.prepare_bump(RELEASE_BRANCH)
         writer = self.publish_writer_commit(
             "notes", "other change\n", "refs/test/independent"
         )
         self.publication_snapshot(writer, first_fetch_is_stale=True)
-        output = self.step(MERGE)
-        self.assertIn("stale info", output)
-        self.assertIn("failed on attempt 1", output)
-        self.assertIn("succeeded on attempt 2", output)
-        self.assertEqual(
-            self.git(self.remote, "show", "-s", "--format=%P", RELEASE_BRANCH),
-            f"{writer} {bump}",
-        )
+        self.apply()
+        first, last = self.assert_receipt(RELEASE_BRANCH, writer, count=2)
+        self.assertEqual(first["state"], "closed")
+        self.assertFalse(first["merged"])
+        self.assertEqual(first["head"]["sha"], bump)
+        self.assertNotEqual(first["head"]["ref"], last["head"]["ref"])
+        self.assertNotEqual(first["head"]["sha"], last["head"]["sha"])
         self.assertEqual(
             self.git(self.remote, "show", f"{RELEASE_BRANCH}:notes"), "other change"
         )
@@ -336,7 +565,6 @@ fi
             self.git(self.remote, "show", f"{RELEASE_BRANCH}:{PACKAGE_INFO}"),
             NEXT_VERSION.strip(),
         )
-        self.assert_cleanup()
 
     def test_related_target_without_release_fails_before_first_merge(self):
         """Reject a related target whose history omits the selected release file."""
@@ -345,9 +573,8 @@ fi
         writer = self.publish_writer_commit("notes", "independent\n", "refs/test/side")
         self.publication_snapshot(writer, first_fetch_is_stale=False)
         self.refuse_target_updates()
-        output = self.step(MERGE, succeeds=False)
-        self.assertIn("The release commit is no longer on the target branch.", output)
-        self.assertNotIn("failed on attempt", output)
+        self.apply(succeeds=False)
+        self.assertEqual(json.loads(self.records.read_text()), [])
         self.assert_unmodified_target(writer)
         self.assertEqual(
             self.git(
@@ -362,11 +589,10 @@ fi
         earlier = self.git(self.writer, "rev-parse", self.env["RELEASE_SHA"] + "^")
         self.publication_snapshot(earlier, first_fetch_is_stale=True)
         self.refuse_target_updates()
-        output = self.step(MERGE, succeeds=False)
-        self.assertIn("stale info", output)
-        self.assertIn("failed on attempt 1", output)
-        self.assertIn("The release commit is no longer on the target branch.", output)
-        self.assertNotIn("failed on attempt 2", output)
+        self.apply(succeeds=False)
+        records = json.loads(self.records.read_text())
+        self.assertEqual(len(records), 1)
+        self.assertFalse(records[0]["merged"])
         self.assert_unmodified_target(earlier)
         self.assertEqual(
             self.git(
@@ -384,10 +610,8 @@ fi
         self.git(self.writer, "push", "origin", RELEASE_BRANCH)
         writer = self.git(self.writer, "rev-parse", "HEAD")
         self.refuse_target_updates()
-        output = self.step(MERGE, succeeds=False)
-        self.assertIn(
-            "The target merge changes paths outside the generated version bump.", output
-        )
+        self.apply(succeeds=False)
+        self.assertEqual(json.loads(self.records.read_text()), [])
         self.assert_unmodified_target(writer)
         self.assertEqual(
             self.git(self.remote, "show", f"{RELEASE_BRANCH}:{moved}"), VERSION.strip()
@@ -406,17 +630,16 @@ fi
         winner = self.publish_writer_commit(
             PACKAGE_INFO, conflicting, "refs/heads/" + RELEASE_BRANCH
         )
-        output = self.step(MERGE, succeeds=False)
-        self.assertIn("CONFLICT", output)
-        self.assert_cleanup()
+        self.apply(succeeds=False)
+        self.assertEqual(json.loads(self.records.read_text()), [])
         self.assertEqual(self.git(self.remote, "rev-parse", RELEASE_BRANCH), winner)
         self.assertEqual(
             self.git(self.remote, "show", f"{RELEASE_BRANCH}:{PACKAGE_INFO}"),
             conflicting.strip(),
         )
 
-    def test_rejected_push_fails_after_three_attempts(self):
-        """Enforce a real receive hook and leave the release target at its starting SHA."""
+    def test_policy_denial_creates_no_additional_pr(self):
+        """A stable target rejection must never manufacture a fresh pull request."""
         self.prepare_bump(RELEASE_BRANCH)
         executable(
             self.remote / "hooks/update",
@@ -426,12 +649,117 @@ fi
 fi
 """,
         )
-        self.step(MERGE, succeeds=False)
+        self.apply(succeeds=False)
+        records = json.loads(self.records.read_text())
+        self.assertEqual(len(records), 1)
+        self.assertFalse(records[0]["merged"])
         self.assertEqual(
             (self.root / "rejected").read_text().splitlines(),
             [self.env["BUMP_COMMIT"]] * 3,
         )
-        self.assert_cleanup()
         self.assertEqual(
             self.git(self.remote, "rev-parse", RELEASE_BRANCH), self.env["RELEASE_SHA"]
         )
+
+    def test_reverted_older_bump_cannot_certify_a_retry(self):
+        """Leave a deliberate revert of the original verified bump in place."""
+        bump = self.prepare_bump(RELEASE_BRANCH)
+        self.git(self.runner, "push", "origin", f"{bump}:refs/heads/{RELEASE_BRANCH}")
+        self.git(self.writer, "pull", "--ff-only")
+        self.git(self.writer, "revert", "--no-edit", bump)
+        self.git(self.writer, "push", "origin", RELEASE_BRANCH)
+        tip = self.git(self.writer, "rev-parse", "HEAD")
+        self.apply(succeeds=False)
+        self.assertEqual(json.loads(self.records.read_text()), [])
+        self.assertEqual(self.git(self.remote, "rev-parse", RELEASE_BRANCH), tip)
+        self.assertEqual(
+            self.git(self.remote, "show", f"{tip}:{PACKAGE_INFO}"), VERSION.strip()
+        )
+
+    def test_independent_edit_inside_version_file_is_preserved(self):
+        """A mergeable edit outside the numeric version still changes the expected file blob."""
+        self.prepare_bump(RELEASE_BRANCH)
+        hybrid = VERSION + "BUILD_LABEL = 'concurrent'\n"
+        tip = self.publish_writer_commit(
+            PACKAGE_INFO, hybrid, "refs/heads/" + RELEASE_BRANCH
+        )
+        self.apply(succeeds=False)
+        self.assertEqual(json.loads(self.records.read_text()), [])
+        self.assertEqual(self.git(self.remote, "rev-parse", RELEASE_BRANCH), tip)
+        self.assertEqual(
+            self.git(self.remote, "show", f"{tip}:{PACKAGE_INFO}"), hybrid.strip()
+        )
+
+    def receipt_snapshot(self, *, reverted):
+        """Prepare the real target history a later read could observe after a completed push."""
+        bump = self.prepare_bump(RELEASE_BRANCH)
+        snapshot = self.root / "receipt.git"
+        self.git(self.root, "clone", "--bare", str(self.remote), str(snapshot))
+        if reverted:
+            self.git(
+                self.runner,
+                "push",
+                str(snapshot),
+                f"{bump}:refs/heads/{RELEASE_BRANCH}",
+            )
+            self.git(
+                self.writer, "fetch", str(snapshot), "refs/heads/" + RELEASE_BRANCH
+            )
+            self.git(self.writer, "merge", "--ff-only", "FETCH_HEAD")
+            self.git(self.writer, "revert", "--no-edit", bump)
+            self.git(
+                self.writer, "push", str(snapshot), "HEAD:refs/heads/" + RELEASE_BRANCH
+            )
+        self.git(self.runner, "remote", "set-url", "--push", "origin", str(self.remote))
+        self.env["RECEIPT_SNAPSHOT"] = str(snapshot)
+        self.apply(succeeds=False)
+        records = json.loads(self.records.read_text())
+        self.assertEqual(len(records), 1)
+        self.assertTrue(records[0]["merged"])
+        self.assertEqual(records[0]["merge_commit_sha"], bump)
+        self.assertEqual(
+            self.git(snapshot, "show", f"{RELEASE_BRANCH}:{PACKAGE_INFO}"),
+            VERSION.strip(),
+        )
+
+    def test_reverted_after_push_fails_receipt(self):
+        """A merged PR for a reachable commit cannot certify reverted version bytes."""
+        self.receipt_snapshot(reverted=True)
+
+    def test_rewound_after_push_fails_receipt(self):
+        """A positive PR receipt fails when the target no longer contains its commit."""
+        self.receipt_snapshot(reverted=False)
+
+    def test_unmerged_pr_cannot_certify_receipt(self):
+        """A successful Git push alone cannot establish a native merged pull request."""
+        self.prepare_bump(RELEASE_BRANCH)
+        self.env["WITHHOLD_MERGED"] = "true"
+        self.apply(succeeds=False)
+        self.assertFalse(json.loads(self.records.read_text())[0]["merged"])
+
+    def test_wrong_native_merge_sha_cannot_certify_receipt(self):
+        """Reject a positive merged flag attached to the wrong commit."""
+        self.prepare_bump(RELEASE_BRANCH)
+        self.env["MISMATCH_RECEIPT"] = "true"
+        self.apply(succeeds=False)
+        self.assertEqual(
+            json.loads(self.records.read_text())[0]["merge_commit_sha"], "0" * 40
+        )
+
+    def test_foreign_pull_identity_refuses_both_publish_and_cleanup(self):
+        """Disputed head repository identity must preserve the target and the scratch ref."""
+        bump = self.prepare_bump(RELEASE_BRANCH)
+        self.env["FOREIGN_PR_HEAD"] = "true"
+        self.apply(succeeds=False)
+        (record,) = json.loads(self.records.read_text())
+        self.assertFalse(record["merged"])
+        self.assertEqual(
+            self.git(self.remote, "rev-parse", RELEASE_BRANCH), self.env["RELEASE_SHA"]
+        )
+        self.assertEqual(
+            self.git(self.remote, "rev-parse", record["head"]["ref"]), bump
+        )
+
+
+if __name__ == "__main__":
+    pull_request_api()

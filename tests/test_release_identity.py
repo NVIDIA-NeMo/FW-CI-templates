@@ -235,6 +235,14 @@ gh() {
         create = steps["Create and push deployment branch"]
         merge = steps["Merge deploy-release branch into target"]
         cleanup = steps["Delete temporary branch"]
+        protected = steps["Apply protected version bump"]
+        trusted = steps["Check out the protected bump implementation"]
+        self.assertEqual(trusted["with"]["ref"], "${{ job.workflow_sha }}")
+        self.assertEqual(
+            trusted["with"]["repository"], "${{ job.workflow_repository }}"
+        )
+        self.assertFalse(trusted["with"]["persist-credentials"])
+        self.assertEqual(trusted["if"], protected["if"])
         for environment, opt_in, automatic in (
             ("", False, True),
             ("gym-release", False, False),
@@ -261,11 +269,14 @@ gh() {
                 context["env.IS_INERT"] = str(inert).lower()
                 self.assertEqual(expression(create["if"], context), not inert)
                 self.assertEqual(
-                    expression(merge["if"], context), automatic and not inert
+                    expression(protected["if"], context), opt_in and not inert
+                )
+                self.assertEqual(
+                    expression(merge["if"], context), not environment and not inert
                 )
                 self.assertEqual(
                     expression(cleanup["if"].removeprefix("always() && "), context),
-                    automatic and not inert,
+                    not environment and not inert,
                 )
 
 

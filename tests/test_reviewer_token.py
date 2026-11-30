@@ -8,7 +8,6 @@ from runpy import run_path
 import pytest
 import yaml
 
-
 ROOT = Path(__file__).resolve().parents[1]
 VERIFIER = run_path(str(ROOT / ".github/actions/verify-review-context/verify.py"))
 VERIFY = VERIFIER["verified_context"]
@@ -344,6 +343,28 @@ def test_protected_resolution_precedes_signing_and_keeps_roster_credential_separ
     assert (
         roster["with"]["github_token"]
         == "${{ secrets.ROSTER_TOKEN || secrets.NVIDIA_MANAGEMENT_ORG_PAT }}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("job", "request_step"),
+    [("suggest-reviewers", "resolve"), ("request-team", "request-team")],
+)
+def test_reviewer_failure_alert_links_to_pr_and_run(job, request_step):
+    """Prefer the request error and retain both links when the request wrote no detail."""
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/_suggest_reviewers.yml").read_text()
+    )
+    alert = next(
+        step
+        for step in workflow["jobs"][job]["steps"]
+        if step["name"].startswith("Alert Slack")
+    )
+    assert alert["with"]["message"] == (
+        "${{ steps." + request_step + ".outputs.failure_message || "
+        "format('suggest-reviewers could not resolve or request reviewers on {0} -- "
+        "{1}/{2}/actions/runs/{3}', needs.resolve-pr.outputs.html_url, "
+        "github.server_url, github.repository, github.run_id) }}"
     )
 
 

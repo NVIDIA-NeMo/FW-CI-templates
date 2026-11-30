@@ -534,5 +534,5 @@ jobs:
         if: failure() && needs.suggest-reviewers.outputs.slack_configured == 'true'
         uses: $/.github/actions/send-slack-alert
         with:
-          message: ${{ steps.request-team.outputs.failure_message || format('Could not request team reviewers on {0}', needs.resolve-pr.outputs.html_url) }}
+          message: ${{ steps.request-team.outputs.failure_message || format('suggest-reviewers could not resolve or request reviewers on {0} -- {1}/{2}/actions/runs/{3}', needs.resolve-pr.outputs.html_url, github.server_url, github.repository, github.run_id) }}
           webhook: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}

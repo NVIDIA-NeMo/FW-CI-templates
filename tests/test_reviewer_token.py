@@ -1,28 +1,253 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
-"""Verify the installation token boundary for GitHub team review requests."""
+"""Verify protected reviewer credentials and the approved mirror lifecycle."""
 
 from pathlib import Path
+from runpy import run_path
 
+import pytest
 import yaml
 
 
-def test_team_token_limits_pr_writes_to_the_calling_repository():
-    """Keep organization membership reads and restrict repository access."""
-    workflow_path = (
-        Path(__file__).resolve().parents[1] / ".github/workflows/_suggest_reviewers.yml"
+ROOT = Path(__file__).resolve().parents[1]
+VERIFY = run_path(str(ROOT / ".github/actions/verify-review-context/verify.py"))[
+    "verified_context"
+]
+SHA = "a" * 40
+BASE = "b" * 40
+
+
+def context():
+    """Build the fields GitHub supplies in a workflow_run event for a mirror push."""
+    repo = {"id": 23, "default_branch": "main", "full_name": "sample/Gym"}
+    workflow = {"id": 10, "path": ".github/workflows/cicd-main.yml"}
+    run = {
+        "event": "push",
+        "actor": {"type": "Bot", "id": 138252374},
+        "workflow_id": 10,
+        "path": workflow["path"],
+        "repository": {"id": 23},
+        "head_repository": {"id": 23},
+        "head_branch": "pull-request/2",
+        "head_sha": SHA,
+    }
+    event = {
+        "repository": repo,
+        "workflow": workflow,
+        "workflow_run": run,
+        "action": "requested",
+    }
+    env = {
+        "OPERATION": "reviewers",
+        "PR_NUMBER": "",
+        "EXPECTED_HEAD": "",
+        "GITHUB_REPOSITORY": "sample/Gym",
+        "GITHUB_REPOSITORY_ID": "23",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_EVENT_NAME": "workflow_run",
+        "CALLER_WORKFLOW_REF": "sample/Gym/.github/workflows/suggest-reviewers.yml@refs/heads/main",
+    }
+    api = {
+        "repos/sample/Gym/pulls/2": {
+            "state": "open",
+            "number": 2,
+            "draft": False,
+            "user": {"login": "contributor"},
+            "html_url": "https://github.com/sample/Gym/pull/2",
+            "base": {"sha": BASE, "repo": {"id": 23}},
+            "head": {"sha": SHA},
+        },
+        "repos/sample/Gym/git/ref/heads/pull-request/2": {"object": {"sha": SHA}},
+    }
+    return env, event, api
+
+
+@pytest.mark.parametrize("action", ["requested", "in_progress", "completed"])
+def test_current_mirror_and_team_publication(action):
+    """Recognize both first and later run attempts while the approved head remains current."""
+    env, event, api = context()
+    event["action"] = action
+    env["EXPECTED_HEAD"] = SHA
+    assert VERIFY(env, event, api.__getitem__)["head"]["sha"] == SHA
+
+
+@pytest.mark.parametrize(
+    ("where", "key", "other"),
+    [
+        ("env", "GITHUB_REF", "refs/heads/feature"),
+        (
+            "env",
+            "CALLER_WORKFLOW_REF",
+            "sample/Gym/.github/workflows/other.yml@refs/heads/main",
+        ),
+        ("env", "GITHUB_REPOSITORY_ID", "77"),
+        ("env", "GITHUB_EVENT_NAME", "push"),
+        ("env", "GITHUB_REPOSITORY", "other/Gym"),
+        ("env", "PR_NUMBER", "2"),
+        ("env", "EXPECTED_HEAD", BASE),
+        ("event", "action", "other"),
+        ("run", "event", "pull_request"),
+        ("run", "actor", {"type": "Bot", "id": 17}),
+        ("run", "workflow_id", 11),
+        ("run", "path", ".github/workflows/other.yml"),
+        ("run", "repository", {"id": 77}),
+        ("run", "head_repository", {"id": 77}),
+        ("run", "head_branch", "pull-request/02"),
+        ("run", "head_sha", BASE),
+        ("workflow", "path", ".github/workflows/other.yml"),
+        ("mirror", "sha", BASE),
+        ("pr", "state", "closed"),
+        ("pr", "number", 1),
+        ("pr", "base", {"sha": BASE, "repo": {"id": 77}}),
+        ("pr", "head", {"sha": BASE}),
+    ],
+)
+def test_reject_mismatched_sources(where, key, other):
+    """Reject inconsistent inputs before issuing an installation token."""
+    env, event, api = context()
+    records = {
+        "env": env,
+        "event": event,
+        "run": event["workflow_run"],
+        "workflow": event["workflow"],
+        "mirror": api["repos/sample/Gym/git/ref/heads/pull-request/2"]["object"],
+        "pr": api["repos/sample/Gym/pulls/2"],
+    }
+    records[where][key] = other
+    with pytest.raises(ValueError):
+        VERIFY(env, event, api.__getitem__)
+
+
+def test_manual_dispatch_uses_live_pr_and_preserves_draft_filter():
+    """A main-branch dispatch can resolve an open PR independently of a mirror run."""
+    env, event, api = context()
+    env.update(GITHUB_EVENT_NAME="workflow_dispatch", PR_NUMBER="2")
+    del api["repos/sample/Gym/git/ref/heads/pull-request/2"]
+    api["repos/sample/Gym/pulls/2"]["draft"] = True
+    assert VERIFY(env, event, api.__getitem__)["draft"] is True
+    env["EXPECTED_HEAD"] = SHA
+    with pytest.raises(ValueError):
+        VERIFY(env, event, api.__getitem__)
+
+
+@pytest.mark.parametrize("trigger", ["schedule", "workflow_dispatch"])
+def test_membership_requires_trusted_caller(trigger):
+    """Membership schedules and manual runs do not need a pull request."""
+    env, event, _ = context()
+    env.update(
+        OPERATION="membership",
+        GITHUB_EVENT_NAME=trigger,
+        CALLER_WORKFLOW_REF="sample/Gym/.github/workflows/validate-codeowners-membership.yml@refs/heads/main",
     )
-    workflow = yaml.load(workflow_path.read_text(), Loader=yaml.BaseLoader)
-    steps = workflow["jobs"]["suggest-reviewers"]["steps"]
-    (mint,) = [
-        step
-        for step in steps
+    assert VERIFY(env, event, {}.__getitem__) is None
+    env["GITHUB_EVENT_NAME"] = "workflow_run"
+    with pytest.raises(ValueError):
+        VERIFY(env, event, {}.__getitem__)
+
+
+@pytest.mark.parametrize(
+    ("filename", "job_id", "legacy_key", "legacy_id"),
+    [
+        ("_suggest_reviewers.yml", "request-team", "BOT_KEY", "app-id"),
+        (
+            "_validate_codeowners_membership.yml",
+            "expand-codeowners-teams",
+            "MEMBERSHIP_APP_PRIVATE_KEY",
+            "membership_app_id",
+        ),
+    ],
+)
+def test_signing_job_only_uses_the_environment_key_in_protected_mode(
+    filename, job_id, legacy_key, legacy_id
+):
+    """Bind the protected key to one fresh runner and a single-repository token."""
+    workflow = yaml.load(
+        (ROOT / ".github/workflows" / filename).read_text(), Loader=yaml.BaseLoader
+    )
+    assert (
+        workflow["on"]["workflow_call"]["inputs"]["protected-pr-app"]["default"]
+        == "false"
+    )
+    jobs = workflow["jobs"]
+    job = jobs[job_id]
+    assert (
+        job["environment"] == "${{ inputs.protected-pr-app && 'pr-automation' || '' }}"
+    )
+    assert all("checkout@" not in step.get("uses", "") for step in job["steps"])
+    mints = [
+        (name, step)
+        for name, definition in jobs.items()
+        for step in definition["steps"]
         if step.get("uses", "").startswith("actions/create-github-app-token@")
     ]
-    assert mint["with"] == {
-        "app-id": "${{ inputs.app-id }}",
-        "private-key": "${{ secrets.BOT_KEY }}",
-        "repositories": "${{ github.event.repository.name }}",
-        "permission-members": "read",
-        "permission-pull-requests": "write",
+    assert len(mints) == 1
+    name, mint = mints[0]
+    assert name == job_id
+    options = mint["with"]
+    assert (
+        options["private-key"]
+        == "${{ secrets[inputs.protected-pr-app && 'PR_AUTOMATION_SIGNING_KEY' || '"
+        + legacy_key
+        + "'] }}"
+    )
+    assert (
+        options["app-id"]
+        == "${{ inputs.protected-pr-app && vars.PR_APP_ID || inputs."
+        + legacy_id
+        + " }}"
+    )
+    assert options["repositories"] == "${{ github.event.repository.name }}"
+    grants = {
+        key: value for key, value in options.items() if key.startswith("permission-")
     }
+    assert grants == (
+        {"permission-members": "read", "permission-pull-requests": "write"}
+        if job_id == "request-team"
+        else {"permission-members": "read"}
+    )
+
+
+def test_protected_resolution_precedes_signing_and_keeps_roster_credential_separate():
+    """Both signing jobs depend on the trusted context and avoid PR artifacts."""
+
+    def jobs(name):
+        """Load the reusable workflow's job graph."""
+        path = ROOT / ".github/workflows" / name
+        return yaml.load(path.read_text(), Loader=yaml.BaseLoader)["jobs"]
+
+    verifier = "$/.github/actions/verify-review-context"
+    review = jobs("_suggest_reviewers.yml")
+    initial = review["resolve-pr"]["steps"]
+    assert (
+        initial[0]["run"].endswith("exit 1\n")
+        and "inputs.workflow_ref" in initial[0]["if"]
+    )
+    assert (
+        initial[1]["uses"] == verifier and initial[1]["if"] == "inputs.protected-pr-app"
+    )
+    assert review["suggest-reviewers"]["needs"] == "resolve-pr"
+    team = review["request-team"]
+    assert set(team["needs"]) == {"resolve-pr", "suggest-reviewers"}
+    assert team["steps"][0]["uses"] == verifier
+    assert (
+        team["steps"][0]["with"]["expected-head"]
+        == "${{ needs.resolve-pr.outputs.head_sha }}"
+    )
+    assert team["steps"][1]["uses"].startswith("actions/create-github-app-token@")
+    membership = jobs("_validate_codeowners_membership.yml")
+    initial = membership["extract-codeowners-users"]["steps"]
+    assert (
+        initial[0]["run"].endswith("exit 1\n")
+        and "inputs.workflow_ref" in initial[0]["if"]
+    )
+    assert initial[1]["uses"] == verifier and initial[1]["with"] == {
+        "operation": "membership"
+    }
+    assert membership["expand-codeowners-teams"]["needs"] == "extract-codeowners-users"
+    expand = membership["expand-codeowners-teams"]["steps"][1]["env"]
+    assert "!inputs.protected-pr-app &&" in expand["GH_TOKEN"]
+    roster = membership["validate-membership"]["steps"][1]
+    assert (
+        roster["with"]["github_token"]
+        == "${{ secrets.ROSTER_TOKEN || secrets.NVIDIA_MANAGEMENT_ORG_PAT }}"
+    )

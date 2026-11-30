@@ -19,8 +19,12 @@
 # Suggestions do not become required reviews. Enforced CODEOWNERS rules remain
 # GitHub-native, and duplicate suggestions are suppressed per changed file.
 #
-# Triggering: supports two caller shapes, resolved uniformly in the
-# `resolve-pr` job below.
+# In protected mode, the default-branch suggest-reviewers.yml caller receives
+# workflow_run events from a copy-pr-bot push to cicd-main.yml or accepts a
+# manual PR number. Its pr-automation environment must allow only the default
+# branch and supply PR_APP_ID and PR_AUTOMATION_SIGNING_KEY.
+#
+# Existing callers can resolve a PR from either event below.
 #   1. A caller with `on: pull_request:` — github.event.pull_request is read
 #      directly (passed in via env: as JSON, since Python has no automatic
 #      access to the event payload the way actions/github-script's
@@ -34,7 +38,7 @@
 #      nv-gha-runners/get-pr-info resolves the actual PR object (number,
 #      base/head sha, draft, author) from the branch name, since a push
 #      event has no pull_request payload of its own. This is the
-#      recommended shape for any repo that can adopt it.
+#      original mirror-triggered caller shape.
 #
 # Failure handling: a failure to request suggested reviewers now fails this
 # job (visible red X) and always alerts Slack (if a webhook is configured) —
@@ -51,6 +55,11 @@
 on:
   workflow_call:
     inputs:
+      protected-pr-app:
+        description: Use the default-branch caller and the main-only pr-automation environment
+        required: false
+        type: boolean
+        default: false
       workflow_ref:
         description: "Optional helper checkout ref. Defaults to the commit defining this reusable workflow."
         required: false
@@ -101,6 +110,20 @@ jobs:
       author: ${{ steps.pr.outputs.author }}
       html_url: ${{ steps.pr.outputs.html_url }}
     steps:
+      - name: Require protected credentials and helpers from this workflow revision
+        if: inputs.protected-pr-app && (inputs.workflow_ref != '' || inputs.app-id != '')
+        run: |
+          echo '::error::Protected mode takes its App ID from pr-automation and pins helpers to the called revision.'
+          exit 1
+
+      - name: Verify default-branch caller and live PR
+        id: protected
+        if: inputs.protected-pr-app
+        uses: $/.github/actions/verify-review-context
+        with:
+          operation: reviewers
+          pr-number: ${{ inputs.pr_number }}
+
       - name: Validate PR mirror ref
         if: startsWith(github.ref, 'refs/heads/pull-request/')
         shell: bash
@@ -115,6 +138,7 @@ jobs:
         id: pr
         shell: python
         env:
+          VERIFIED_PR: ${{ steps.protected.outputs.pr-info }}
           PR_INFO_JSON: ${{ steps.get-pr-info.outputs.pr-info }}
           PR_PAYLOAD_JSON: ${{ toJSON(github.event.pull_request) }}
           PR_NUMBER_INPUT: ${{ inputs.pr_number }}
@@ -140,7 +164,9 @@ jobs:
 
           pr_info_raw = os.environ.get("PR_INFO_JSON", "")
           pr_number_input = os.environ.get("PR_NUMBER_INPUT", "").strip()
-          if pr_number_input:
+          if os.environ["VERIFIED_PR"]:
+              pr = json.loads(os.environ["VERIFIED_PR"])
+          elif pr_number_input:
               if not pr_number_input.isdigit():
                   print(f"::error::pr_number must be a PR number, got {pr_number_input!r}.")
                   raise SystemExit(1)
@@ -180,6 +206,11 @@ jobs:
   suggest-reviewers:
     needs: resolve-pr
     if: needs.resolve-pr.outputs.draft == 'false'
+    outputs:
+      needs_team_step: ${{ steps.resolve.outputs.needs_team_step }}
+      reviewers: ${{ steps.resolve.outputs.reviewers }}
+      team_reviewers: ${{ steps.resolve.outputs.team_reviewers }}
+      slack_configured: ${{ steps.slack-webhook.outputs.configured }}
     runs-on: ubuntu-latest
     steps:
       # Plain bash, not Python -- this was never a github-script/JS step, no
@@ -202,7 +233,7 @@ jobs:
       # A manual run (pr_number) checks out the default branch, which doesn't
       # contain the PR's commits -- fetch its head so the merge-base and diff work.
       - name: Fetch PR head
-        if: inputs.pr_number != ''
+        if: inputs.protected-pr-app || inputs.pr_number != ''
         env:
           PR_NUMBER: ${{ needs.resolve-pr.outputs.number }}
         run: git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
@@ -357,19 +388,51 @@ jobs:
           gh_output("reviewers", json.dumps(new_reviewers))
           gh_output("team_reviewers", json.dumps(new_team_reviewers))
 
+      # always() because a prior step now deliberately fails on a reviewer-
+      # request error -- without always(), GitHub Actions' implicit
+      # success()-gating on this step's own `if:` would skip the alert exactly
+      # when it's needed most. The empty-webhook check matters for the same
+      # reason: the composite action's `curl ... $WEBHOOK` runs under `bash -e`,
+      # so an empty, "optional and unset" webhook would otherwise turn this
+      # alert step itself into a second, unrelated failure.
+      - name: Alert Slack on request failure
+        if: failure() && steps.slack-webhook.outputs.configured == 'true'
+        uses: ./ci-templates/.github/actions/send-slack-alert
+        with:
+          message: ${{ steps.resolve.outputs.failure_message || format('suggest-reviewers could not resolve or request reviewers on {0} -- {1}/{2}/actions/runs/{3}', needs.resolve-pr.outputs.html_url, github.server_url, github.repository, github.run_id) }}
+          webhook: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}
+
+  request-team:
+    needs: [resolve-pr, suggest-reviewers]
+    if: needs.suggest-reviewers.outputs.needs_team_step == 'true'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.protected-pr-app && 'pr-automation' || '' }}
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Recheck current PR and approved mirror before minting
+        if: inputs.protected-pr-app
+        uses: $/.github/actions/verify-review-context
+        with:
+          operation: reviewers
+          pr-number: ${{ inputs.pr_number }}
+          expected-head: ${{ needs.resolve-pr.outputs.head_sha }}
+
       # continue-on-error: true is deliberate -- if minting the App token fails
       # (bad key, App uninstalled, etc.), its output is empty, and the resulting
       # auth failure lands in the next step's own try/except, which reports and
       # fails cleanly instead of this step aborting the job with no Slack alert.
       # No PAT fallback by design: team suggestions require the App to work.
       - name: Create token to request team reviews in this repository
-        if: steps.resolve.outputs.needs_team_step == 'true' && inputs.app-id != ''
+        if: inputs.protected-pr-app || inputs.app-id != ''
         id: team-token
         continue-on-error: true
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
-          app-id: ${{ inputs.app-id }}
-          private-key: ${{ secrets.BOT_KEY }}
+          app-id: ${{ inputs.protected-pr-app && vars.PR_APP_ID || inputs.app-id }}
+          private-key: ${{ secrets[inputs.protected-pr-app && 'PR_AUTOMATION_SIGNING_KEY' || 'BOT_KEY'] }}
+          owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
           permission-members: read
           permission-pull-requests: write
@@ -383,13 +446,12 @@ jobs:
       # separate input swaps in. Requesting a TEAM as a reviewer needs this:
       # the default GITHUB_TOKEN can't do it, regardless of permissions.
       - name: Request suggested reviewers including team
-        if: steps.resolve.outputs.needs_team_step == 'true'
         id: request-team
         shell: python
         env:
           GITHUB_TOKEN: ${{ steps.team-token.outputs.token }}
-          REVIEWERS_JSON: ${{ steps.resolve.outputs.reviewers }}
-          TEAM_REVIEWERS_JSON: ${{ steps.resolve.outputs.team_reviewers }}
+          REVIEWERS_JSON: ${{ needs.suggest-reviewers.outputs.reviewers }}
+          TEAM_REVIEWERS_JSON: ${{ needs.suggest-reviewers.outputs.team_reviewers }}
           PR_NUMBER: ${{ needs.resolve-pr.outputs.number }}
           PR_HTML_URL: ${{ needs.resolve-pr.outputs.html_url }}
         run: |
@@ -457,16 +519,9 @@ jobs:
               print(f"::error::{err}")
               raise SystemExit(1)
 
-      # always() because a prior step now deliberately fails on a reviewer-
-      # request error -- without always(), GitHub Actions' implicit
-      # success()-gating on this step's own `if:` would skip the alert exactly
-      # when it's needed most. The empty-webhook check matters for the same
-      # reason: the composite action's `curl ... $WEBHOOK` runs under `bash -e`,
-      # so an empty, "optional and unset" webhook would otherwise turn this
-      # alert step itself into a second, unrelated failure.
-      - name: Alert Slack on request failure
-        if: failure() && steps.slack-webhook.outputs.configured == 'true'
-        uses: ./ci-templates/.github/actions/send-slack-alert
+      - name: Alert Slack on team request failure
+        if: failure() && needs.suggest-reviewers.outputs.slack_configured == 'true'
+        uses: $/.github/actions/send-slack-alert
         with:
-          message: ${{ steps.resolve.outputs.failure_message || steps.request-team.outputs.failure_message || format('suggest-reviewers could not resolve or request reviewers on {0} -- {1}/{2}/actions/runs/{3}', needs.resolve-pr.outputs.html_url, github.server_url, github.repository, github.run_id) }}
+          message: ${{ steps.request-team.outputs.failure_message || format('Could not request team reviewers on {0}', needs.resolve-pr.outputs.html_url) }}
           webhook: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}

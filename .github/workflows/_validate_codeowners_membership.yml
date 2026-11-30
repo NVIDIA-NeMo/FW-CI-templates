@@ -48,9 +48,17 @@
 #       NVIDIA_MANAGEMENT_ORG_PAT: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
 #       SLACK_TEAM_CHANNEL_WEBHOOK: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}
 
+# Protected callers run validate-codeowners-membership.yml on the default branch
+# by schedule or manual dispatch. The pr-automation environment supplies the
+# team lookup identity. ROSTER_TOKEN remains the separate SSO credential.
 on:
   workflow_call:
     inputs:
+      protected-pr-app:
+        description: Use the default-branch caller and the main-only pr-automation environment
+        required: false
+        type: boolean
+        default: false
       workflow_ref:
         description: "Optional helper checkout ref. Defaults to the commit defining this reusable workflow."
         required: false
@@ -80,8 +88,21 @@ jobs:
   extract-codeowners-users:
     runs-on: ubuntu-latest
     outputs:
-      usernames: ${{ steps.expand.outputs.usernames }}
+      users: ${{ steps.parse.outputs.users }}
+      teams: ${{ steps.parse.outputs.teams }}
     steps:
+      - name: Require protected credentials and helpers from this workflow revision
+        if: inputs.protected-pr-app && (inputs.workflow_ref != '' || inputs.membership_app_id != '')
+        run: |
+          echo '::error::Protected mode takes its App ID from pr-automation and pins helpers to the called revision.'
+          exit 1
+
+      - name: Verify default-branch membership caller
+        if: inputs.protected-pr-app
+        uses: $/.github/actions/verify-review-context
+        with:
+          operation: membership
+
       - name: Checkout calling repo
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -161,24 +182,31 @@ jobs:
           gh_output("users", json.dumps(sorted(users)))
           gh_output("teams", json.dumps(sorted(teams)))
 
+  expand-codeowners-teams:
+    needs: extract-codeowners-users
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.protected-pr-app && 'pr-automation' || '' }}
+    permissions: {}
+    outputs:
+      usernames: ${{ steps.expand.outputs.usernames }}
+    steps:
       - name: Create token to read team membership
         id: membership-token
-        if: inputs.membership_app_id != '' && steps.parse.outputs.teams != '[]'
+        if: (inputs.protected-pr-app || inputs.membership_app_id != '') && needs.extract-codeowners-users.outputs.teams != '[]'
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
-          app-id: ${{ inputs.membership_app_id }}
-          private-key: ${{ secrets.MEMBERSHIP_APP_PRIVATE_KEY }}
+          app-id: ${{ inputs.protected-pr-app && vars.PR_APP_ID || inputs.membership_app_id }}
+          private-key: ${{ secrets[inputs.protected-pr-app && 'PR_AUTOMATION_SIGNING_KEY' || 'MEMBERSHIP_APP_PRIVATE_KEY'] }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
           permission-members: read
 
       - name: Expand teams to member usernames
         id: expand
-        if: steps.parse.outcome == 'success'
         env:
-          GH_TOKEN: ${{ (inputs.membership_app_id == '' && secrets.NVIDIA_MANAGEMENT_ORG_PAT) || steps.membership-token.outputs.token }}
-          USERS_JSON: ${{ steps.parse.outputs.users }}
-          TEAMS_JSON: ${{ steps.parse.outputs.teams }}
+          GH_TOKEN: ${{ (!inputs.protected-pr-app && inputs.membership_app_id == '' && secrets.NVIDIA_MANAGEMENT_ORG_PAT) || steps.membership-token.outputs.token }}
+          USERS_JSON: ${{ needs.extract-codeowners-users.outputs.users }}
+          TEAMS_JSON: ${{ needs.extract-codeowners-users.outputs.teams }}
         run: |
           set -euo pipefail
           all_users=$(jq -c '.' <<< "$USERS_JSON")
@@ -194,13 +222,13 @@ jobs:
           echo "usernames=$all_users" | tee -a "$GITHUB_OUTPUT"
 
   validate-membership:
-    needs: extract-codeowners-users
-    if: needs.extract-codeowners-users.outputs.usernames != '' && needs.extract-codeowners-users.outputs.usernames != '[]'
+    needs: expand-codeowners-teams
+    if: needs.expand-codeowners-teams.outputs.usernames != '' && needs.expand-codeowners-teams.outputs.usernames != '[]'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        username: ${{ fromJson(needs.extract-codeowners-users.outputs.usernames) }}
+        username: ${{ fromJson(needs.expand-codeowners-teams.outputs.usernames) }}
     steps:
       - name: Checkout workflow helpers
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -237,8 +265,8 @@ jobs:
   # (computed in an env: block, where `secrets` access IS allowed), and the
   # "Alert Slack" step gates on that output rather than the raw secret.
   alert-on-failure:
-    needs: [extract-codeowners-users, validate-membership]
-    if: always() && (needs.extract-codeowners-users.result == 'failure' || needs.validate-membership.result == 'failure')
+    needs: [extract-codeowners-users, expand-codeowners-teams, validate-membership]
+    if: always() && (needs.extract-codeowners-users.result == 'failure' || needs.expand-codeowners-teams.result == 'failure' || needs.validate-membership.result == 'failure')
     runs-on: ubuntu-latest
     steps:
       - name: Check Slack webhook configured

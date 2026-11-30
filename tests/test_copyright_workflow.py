@@ -176,6 +176,17 @@ def test_full_tree_runs_independently_of_changed_python_files():
         assert step["if"] == "steps.changed-files.outputs.file_list != ''"
 
 
+def full_tree_check(checkout):
+    """Run the shipped isolated Python step on a checkout."""
+    script = next(step["run"] for step in STEPS if step.get("if") == "inputs.full-tree")
+    return subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        cwd=checkout,
+        capture_output=True,
+        text=True,
+    )
+
+
 def test_full_tree_accepts_legacy_notices_and_reports_untouched_files(tmp_path):
     """Check the full-tree notice policy even when the only staged change is a README."""
     fixtures = {
@@ -186,11 +197,17 @@ def test_full_tree_accepts_legacy_notices_and_reports_untouched_files(tmp_path):
         "package/apache.py": "# Apache\n# License\n",
         "package/at_limit.py": "\n" * 9 + "# Copyright from Apache Contributors\n",
         "package/__init__.py": "pass\n",
-        "package/empty.py": "",
+        "MIT-License/foreign.py": "pass\n",
+        "copyright-from-apache.py": "pass\n",
+        "copyright-external.py": "# NVIDIA CORPORATION\n",
+        "module with spaces.py": "# MIT License\n",
+        "literal*.py": "# MIT License\n",
         "package/sub__init__.py": "pass\n",
         "notice.txt": "plain\n",
         "package/unchanged.py": "missing\n",
         "package/late.py": "\n" * 10 + "# MIT License\n",
+        "wrong header.py": "missing\n",
+        "wrong\nheader.py": "missing\n",
     }
     for name, content in fixtures.items():
         path = tmp_path / name
@@ -209,26 +226,55 @@ def test_full_tree_accepts_legacy_notices_and_reports_untouched_files(tmp_path):
     assert subprocess.check_output(
         ["git", "diff", "--cached", "--name-only", baseline], cwd=tmp_path, text=True
     ).splitlines() == ["README.md"]
-    script = next(step["run"] for step in STEPS if step.get("if") == "inputs.full-tree")
-
-    def check():
-        """Run the shipped isolated Python step on the checked-out files."""
-        return subprocess.run(
-            [sys.executable, "-I", "-c", script],
-            check=False,
-            cwd=tmp_path,
-            capture_output=True,
-            text=True,
-        )
-
-    result = check()
+    result = full_tree_check(tmp_path)
     assert result.returncode == 1
     assert set(result.stdout.splitlines()[1:]) == {
         "path= ./package/unchanged.py",
         "path= ./package/late.py",
+        "path= ./wrong header.py",
+        r"path= ./wrong\nheader.py",
     }
-    for name in ("package/unchanged.py", "package/late.py"):
+    for name in (
+        "package/unchanged.py",
+        "package/late.py",
+        "wrong header.py",
+        "wrong\nheader.py",
+    ):
         (tmp_path / name).write_text("# MIT License\n")
-    result = check()
+    result = full_tree_check(tmp_path)
     assert result.returncode == 0
     assert result.stdout == "Ok: All (Python) files start with copyright notice\n"
+
+
+@pytest.mark.parametrize("names", [("a.py", "z.py"), ("pkg/a.py", "z.py")])
+@pytest.mark.parametrize(
+    "contents, missing",
+    [
+        ((b"", b""), (0, 1)),
+        ((b"", b"# MIT License\n"), ()),
+        ((b"# MIT License\n", b""), (1,)),
+        ((b"pass", b"# MIT License\n"), ()),
+        ((b"# MIT License", b"pass\n"), ()),
+        ((b"pass", b"pass\n"), (0, 1)),
+        ((b"pass\t", b"# MIT License\n"), (0,)),
+    ],
+)
+def test_full_tree_record_boundaries(tmp_path, names, contents, missing):
+    """Preserve find's record boundaries and identify every member of a failed record."""
+    for name in names:
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.touch()
+    traversal = subprocess.check_output(
+        ["find", ".", "-type", "f", "-print0"], cwd=tmp_path
+    )
+    paths = [os.fsdecode(path) for path in traversal.split(b"\0") if path]
+    assert len(paths) == len(contents)
+    for name, content in zip(paths, contents, strict=True):
+        (tmp_path / name).write_bytes(content)
+
+    result = full_tree_check(tmp_path)
+    assert result.returncode == int(bool(missing)), result.stderr
+    assert set(result.stdout.splitlines()[1:]) == {
+        f"path= {paths[index]}" for index in missing
+    }

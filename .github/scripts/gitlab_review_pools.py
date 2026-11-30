@@ -170,20 +170,19 @@ def mr_changed_paths(mr: dict, *, include_deleted: bool = False) -> list[str]:
     return sorted({change["new_path"] for change in changes if not change["deleted_file"]} | deleted)
 
 
-@functools.cache
 def github_members(owner: str) -> list[str]:
-    """Expand a GitHub team live, or retain a single account.
-
-    Cached for the process lifetime: one run reads each team once even when it
-    appears as a suggested owner, a required owner and the fallback.
-    """
+    """Expand a GitHub team live, or retain a single account. Mentions are case-insensitive."""
     name = owner.removeprefix("@").casefold()
     if "@" in name:
         raise RuntimeError("email owners are not supported; use a GitHub login or team")
-    if "/" not in name:
-        return [name]
-    organization, team = name.split("/", 1)
-    users = api("gh", f"orgs/{organization}/teams/{team}/members?per_page=100", paginate=True)
+    return [name] if "/" not in name else team_members(name)
+
+
+@functools.cache
+def team_members(team: str) -> list[str]:
+    """Read one GitHub team once per process, however many owner sets name it."""
+    organization, slug = team.split("/", 1)
+    users = api("gh", f"orgs/{organization}/teams/{slug}/members?per_page=100", paginate=True)
     return sorted(user["login"] for user in users)
 
 
@@ -247,10 +246,9 @@ def resolve_identities(
                 emails = {str(user.get(field) or "").strip().casefold() for field in ("email", "public_email")}
                 if email not in emails:
                     continue
+            identities[login] = user["username"]
         except (RuntimeError, KeyError, TypeError) as error:
             problems.append(f"{login}: {error}")
-            continue
-        identities[login] = user["username"]
     return identities, problems
 
 

@@ -30,6 +30,7 @@ from gitlab_review_pools import (
     resolve_identities,
     resolve_pools,
     resolve_sides,
+    team_members,
     voided_required_rules,
 )
 
@@ -611,7 +612,7 @@ class RequiredCodeOwnerPoolTests(unittest.TestCase):
     """Mirror GitHub's required code-owner review as one-approval GitLab rules."""
 
     def setUp(self) -> None:
-        github_members.cache_clear()
+        team_members.cache_clear()
 
     MR = {
         "sha": "a",
@@ -1467,6 +1468,23 @@ class RequiredCodeOwnerPoolTests(unittest.TestCase):
     def test_owner_mentions_are_case_insensitive(self):
         rules = "\n".join(["/a/ @Org/Bio", "/b/ @org/bio"])
         self.assertEqual(enforced_owner_groups(rules, ["a/x.py", "b/y.py"]), [["@org/bio"]])
+        self.assertEqual(
+            enforced_owner_groups("* @org/root\n/* @org/top", ["README.md", "src/a.py"]), [["@org/root"], ["@org/top"]]
+        )
+        with patch("gitlab_review_pools.api", return_value=[{"login": "Ann"}]) as request:
+            self.assertEqual(github_members("@Org/Bio"), github_members("@org/bio"))
+        self.assertEqual(request.call_count, 1, "mixed-case mentions share one cached lookup")
+
+    def test_malformed_user_details_on_the_email_path_are_an_identity_problem(self):
+        roster = {"ann": {"nvidia_email": "ann@nvidia.com"}}
+        with (
+            patch("gitlab_review_pools.sso_roster", return_value=roster),
+            patch(
+                "gitlab_review_pools.api",
+                side_effect=[[{"id": 7, "username": "ann"}], {"id": 7, "email": "ann@nvidia.com"}],
+            ),
+        ):
+            self.assertEqual(resolve_identities({"ann"}, "example.test"), ({}, ["ann: 'username'"]))
 
     def test_fallback_requires_the_enforcement_flag(self):
         argv = ["script", "--gitlab-host", "h", "--project", "1", "--mr", "2", "--target-branch", "b"]

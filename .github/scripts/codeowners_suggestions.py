@@ -75,7 +75,8 @@ def to_glob(pattern: str) -> list[str]:
     p = re.sub(r"(?<!\\)((?:\\\\)*)([()|])", r"\1\\\2", p)
 
     if p == "*" and not dir_only:
-        return ["**"]
+        # "*" owns everything; "/*" owns root-level entries only, like "docs/*".
+        return ["*"] if anchored else ["**"]
 
     if dir_only:
         # Trailing "**" components name any directory ("**/", "/src/**/"), so they must

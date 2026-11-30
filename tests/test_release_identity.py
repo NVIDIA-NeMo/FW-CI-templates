@@ -13,7 +13,6 @@ from pathlib import Path
 
 import yaml
 
-
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
 
 
@@ -109,17 +108,18 @@ gh() {
 }
 """
         pattern = "[rv][0-9].[0-9].[0-9]"
-        rule = dict(
-            pattern=pattern,
-            restrictsPushes=True,
-            blocksCreations=True,
-            requiresApprovingReviews=True,
-            requiresCodeOwnerReviews=True,
-        )
+        rule = {
+            "pattern": pattern,
+            "restrictsPushes": True,
+            "blocksCreations": True,
+            "requiresApprovingReviews": True,
+            "requiresCodeOwnerReviews": True,
+        }
         tip = "b" * 40
         for target, changes, status, event_ref, accepted in (
             ("r1.2.3", {}, "ahead", "main", True),
             ("r1.2.3", {}, "identical", "main", True),
+            ("maintenance", {}, "identical", "main", True),
             (
                 "main",
                 {"pattern": "main", "restrictsPushes": False},
@@ -161,65 +161,79 @@ gh() {
                         {"branchProtectionRule": rule | changes, "target": {"oid": tip}}
                     ),
                 )
-                run = subprocess.run(
-                    ["bash", "-euo", "pipefail", "-c", mocks + step["run"]],
-                    env=env,
-                    capture_output=True,
-                )
-                self.assertEqual(run.returncode == 0, accepted, run.stderr)
+                for automatic in ("false", "true"):
+                    run = subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", mocks + step["run"]],
+                        env=env | {"AUTO_MERGE_BUMP": automatic},
+                        check=False,
+                        capture_output=True,
+                    )
+                    expected = accepted and (
+                        automatic == "false" or target != "maintenance"
+                    )
+                    self.assertEqual(run.returncode == 0, expected, run.stderr)
 
-    def test_protected_bump_waits_for_pr_review(self):
-        """Keep the new topic branch available for reviewers and native checks."""
+    def test_automatic_bump_requires_protected_configuration(self):
+        """Require the protected environment and existing admin authorization when opted in."""
+        definition = yaml.load(
+            (WORKFLOWS / "_release_bump.yml").read_text(), Loader=yaml.BaseLoader
+        )
+        option = definition["on"]["workflow_call"]["inputs"]["merge-protected-bump"]
+        self.assertEqual(option["default"], "false")
+        first = self.bump["steps"][0]
+        self.assertEqual(first["name"], "Check protected automatic bump configuration")
+        self.assertIn("exit 1", first["run"])
+        for opt_in in (True, False):
+            for environment in ("", "rl-release"):
+                for admins in (True, False):
+                    context = {
+                        "inputs.merge-protected-bump": opt_in,
+                        "inputs.release-environment": environment,
+                        "inputs.restrict-to-admins": admins,
+                    }
+                    self.assertEqual(
+                        expression(first["if"], context),
+                        opt_in and not (environment and admins),
+                    )
+
+    def test_bump_uses_the_selected_review_and_cleanup_policy(self):
+        """Preserve the legacy and review-only defaults and keep both rehearsal modes inert."""
         steps = {step.get("name"): step for step in self.bump["steps"]}
         create = steps["Create and push deployment branch"]
         merge = steps["Merge deploy-release branch into target"]
         cleanup = steps["Delete temporary branch"]
-        for environment in ("", "gym-release"):
+        for environment, opt_in, automatic in (
+            ("", False, True),
+            ("gym-release", False, False),
+            ("rl-release", True, True),
+        ):
             context = {
                 "inputs.release-environment": environment,
-                "env.IS_INERT": "false",
+                "inputs.merge-protected-bump": opt_in,
             }
-            self.assertTrue(expression(create["if"], context))
-            self.assertEqual(expression(merge["if"], context), not environment)
             self.assertEqual(
-                expression(cleanup["if"].removeprefix("always() && "), context),
-                not environment,
+                expression(self.bump["env"]["AUTO_MERGE_BUMP"], context), automatic
             )
-            prefix = expression(create["env"]["BUMP_BRANCH_PREFIX"], context)
+            context["env.AUTO_MERGE_BUMP"] = str(automatic).lower()
+            self.assertEqual(expression(create["env"]["VERIFY_BUMP"], context), opt_in)
             self.assertEqual(
-                prefix, "release-bump" if environment else "deploy-release"
+                expression(create["env"]["BUMP_BRANCH_PREFIX"], context),
+                "deploy-release" if automatic else "release-bump",
             )
-
-    def test_only_legacy_bump_commits_skip_ci(self):
-        """Allow required GitHub checks to run on the protected bump PR head."""
-        create = next(
-            step
-            for step in self.bump["steps"]
-            if step.get("name") == "Create and push deployment branch"
-        )
-        commit = next(
-            line.strip()
-            for line in create["run"].splitlines()
-            if line.strip().startswith("git commit ")
-        )
-        title = "beep boop 🤖: Bumping Gym to v1.2.4"
-        for environment, expected in (
-            ("gym-release", title),
-            ("", title + " [skip ci]"),
-        ):
-            with self.subTest(environment=environment):
-                suffix = expression(
-                    create["env"]["CI_SKIP_SUFFIX"],
-                    {"inputs.release-environment": environment},
+            self.assertEqual(
+                expression(create["env"]["CI_SKIP_SUFFIX"], context),
+                " [skip ci]" if automatic else "",
+            )
+            for inert in (True, False):
+                context["env.IS_INERT"] = str(inert).lower()
+                self.assertEqual(expression(create["if"], context), not inert)
+                self.assertEqual(
+                    expression(merge["if"], context), automatic and not inert
                 )
-                result = subprocess.run(
-                    ["bash", "-eu", "-c", 'git() { printf "%s" "$4"; }\n' + commit],
-                    env=dict(os.environ, BUMP_TITLE=title, CI_SKIP_SUFFIX=suffix),
-                    capture_output=True,
-                    text=True,
-                    check=True,
+                self.assertEqual(
+                    expression(cleanup["if"].removeprefix("always() && "), context),
+                    automatic and not inert,
                 )
-                self.assertEqual(result.stdout, expected)
 
 
 class ProtectedReleaseTagTests(unittest.TestCase):
@@ -267,6 +281,7 @@ class ProtectedReleaseTagTests(unittest.TestCase):
         return subprocess.run(
             ["bash", "-eo", "pipefail", "-c", self.step["run"]],
             cwd=self.checkout,
+            check=False,
             env=dict(os.environ, TAG_PREFIX="pkg-", VERSION=version, RELEASE_SHA=sha),
             capture_output=True,
             text=True,

@@ -496,40 +496,68 @@ jobs:
         if: env.IS_INERT == 'false' && env.AUTO_MERGE_BUMP == 'true'
         env:
           GH_TOKEN: ${{ steps.release-token.outputs.token || steps.app-token.outputs.token }}
+          VERIFY_BUMP: ${{ inputs.merge-protected-bump }}
         run: |
           cd -- "$GITHUB_RUN_ID"
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          git fetch origin "$VERSION_BUMP_BRANCH"
-          git checkout "$VERSION_BUMP_BRANCH"
-          if [[ -n "${BUMP_COMMIT:-}" ]]; then
-            test "$(git symbolic-ref HEAD)" = "refs/heads/$VERSION_BUMP_BRANCH"
+          fetch_ref="$VERSION_BUMP_BRANCH"
+          bump_ref="$TMP_BRANCH"
+          if [[ "$VERIFY_BUMP" == true ]]; then
+            bump_ref="${BUMP_COMMIT:?Missing generated version commit}"
+            fetch_ref="refs/heads/$VERSION_BUMP_BRANCH"
+            git diff --no-renames --name-only -z "$BUMP_COMMIT^" "$BUMP_COMMIT" > "$RUNNER_TEMP/bump-commit-paths"
+            excluded_paths=()
+            while IFS= read -r -d '' path; do
+              excluded_paths+=(":(top,exclude,literal)$path")
+            done < "$RUNNER_TEMP/bump-commit-paths"
+            test "${#excluded_paths[@]}" -gt 0
           fi
-          git merge "${BUMP_COMMIT:-$TMP_BRANCH}"
 
           for attempt in {1..3}; do
-            if git push origin "$VERSION_BUMP_BRANCH"; then
+            git fetch origin "$fetch_ref"
+            if [[ "$VERIFY_BUMP" == true ]]; then
+              target_tip=$(git rev-parse FETCH_HEAD)
+              if ! git merge-base --is-ancestor "$BUMP_COMMIT^" "$target_tip"; then
+                echo "::error::The release commit is no longer on the target branch."
+                exit 1
+              fi
+              git checkout -B "$VERSION_BUMP_BRANCH" "$target_tip"
+            elif [[ $attempt == 1 ]]; then
+              git checkout "$VERSION_BUMP_BRANCH"
+            else
+              git reset --hard "origin/$VERSION_BUMP_BRANCH"
+            fi
+            git merge "$bump_ref"
+            push_args=(origin "$VERSION_BUMP_BRANCH")
+            if [[ "$VERIFY_BUMP" == true ]]; then
+              candidate=$(git rev-parse HEAD)
+              git merge-base --is-ancestor "$target_tip" "$candidate"
+              git merge-base --is-ancestor "$BUMP_COMMIT" "$candidate"
+              if ! git diff --quiet --no-renames "$target_tip" "$candidate" -- . "${excluded_paths[@]}"; then
+                echo "::error::The target merge changes paths outside the generated version bump."
+                exit 1
+              fi
+              push_args=(--force-with-lease="$fetch_ref:$target_tip" origin "$candidate:$fetch_ref")
+            fi
+            if git push "${push_args[@]}"; then
               echo "Git push to $VERSION_BUMP_BRANCH succeeded on attempt $attempt"
               break
             else
               echo "Git push to $VERSION_BUMP_BRANCH failed on attempt $attempt"
               if [[ $attempt -lt 3 ]]; then
                 sleep $((RANDOM % 3 + 1))
-                git fetch origin "$VERSION_BUMP_BRANCH"
-                git reset --hard "origin/$VERSION_BUMP_BRANCH"
-                git merge "${BUMP_COMMIT:-$TMP_BRANCH}"
               else
                 echo "Git push to $VERSION_BUMP_BRANCH failed after 3 attempts"
                 exit 1
               fi
             fi
           done
-          if [[ -n "${BUMP_COMMIT:-}" ]]; then
+          if [[ "$VERIFY_BUMP" == true ]]; then
             git fetch --no-tags origin "refs/heads/$VERSION_BUMP_BRANCH"
-            git merge-base --is-ancestor "$BUMP_COMMIT" HEAD
-            git merge-base --is-ancestor HEAD FETCH_HEAD
+            git merge-base --is-ancestor "$candidate" FETCH_HEAD
           fi
 
       - name: Delete temporary branch

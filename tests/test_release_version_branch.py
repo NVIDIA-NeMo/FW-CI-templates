@@ -12,6 +12,7 @@ import yaml
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/_release_bump.yml"
 PACKAGE_INFO = "example/package_info.py"
+RELEASE_NOTE = "release-note"
 VERSION = 'MAJOR = 0\nMINOR = 8\nPATCH = 0\nPRE_RELEASE = ""\n'
 NEXT_VERSION = VERSION.replace("PATCH = 0", "PATCH = 1")
 RELEASE_BRANCH = "r0.8.0"
@@ -124,11 +125,15 @@ printf '%s\\n' 'https://example.invalid/pull/17'
         self.git(
             self.root, "init", "--bare", "--initial-branch", target, str(self.remote)
         )
+        self.git(self.remote, "config", "receive.denyNonFastForwards", "true")
         self.git(self.root, "clone", str(self.remote), str(self.writer))
         package = self.writer / PACKAGE_INFO
         package.parent.mkdir()
         package.write_text(VERSION)
         self.git(self.writer, "add", PACKAGE_INFO)
+        self.git(self.writer, "commit", "-m", "Common version metadata")
+        (self.writer / RELEASE_NOTE).write_text("Selected release content\n")
+        self.git(self.writer, "add", RELEASE_NOTE)
         self.git(self.writer, "commit", "-m", "Release source")
         self.git(self.writer, "push", "origin", target)
         source = self.git(self.writer, "rev-parse", "HEAD")
@@ -174,6 +179,48 @@ printf '%s\\n' 'https://example.invalid/pull/17'
         self.git(self.writer, "push", "origin", f"HEAD:{ref}")
         return self.git(self.writer, "rev-parse", "HEAD")
 
+    def publication_snapshot(self, advertised, *, first_fetch_is_stale):
+        """Give receive-pack the advertised target and fetch it when the job retries."""
+        snapshot = self.root / "published.git"
+        target = self.env["VERSION_BUMP_BRANCH"]
+        topic = self.env["TMP_BRANCH"]
+        self.git(self.root, "init", "--bare", "--initial-branch", target, str(snapshot))
+        self.git(snapshot, "config", "receive.denyNonFastForwards", "true")
+        self.git(
+            self.remote,
+            "push",
+            str(snapshot),
+            f"{advertised}:refs/heads/{target}",
+            f"refs/heads/{topic}:refs/heads/{topic}",
+        )
+        self.git(self.runner, "remote", "set-url", "--push", "origin", str(snapshot))
+        if first_fetch_is_stale:
+            self.env["PUBLICATION_SNAPSHOT"] = str(snapshot)
+            executable(
+                self.root / "bin/sleep",
+                'git remote set-url origin "$PUBLICATION_SNAPSHOT"\n',
+            )
+        else:
+            self.git(self.runner, "remote", "set-url", "origin", str(snapshot))
+        self.remote = snapshot
+
+    def refuse_target_updates(self):
+        """Record and reject any server-side update to the protected test destination."""
+        executable(
+            self.remote / "hooks/update",
+            """if [[ $1 == "refs/heads/$VERSION_BUMP_BRANCH" ]]; then
+  touch "$RUNNER_TEMP/unexpected-update"
+  exit 1
+fi
+""",
+        )
+
+    def assert_unmodified_target(self, oid):
+        """Verify that Git rejected the candidate before the receiving hook saw it."""
+        self.assertFalse((self.root / "unexpected-update").exists())
+        self.assertEqual(self.git(self.remote, "rev-parse", RELEASE_BRANCH), oid)
+        self.assert_cleanup()
+
     def assert_cleanup(self):
         """Execute the always-run cleanup and verify it removes the exact temporary ref."""
         self.step(CLEANUP)
@@ -202,6 +249,23 @@ printf '%s\\n' 'https://example.invalid/pull/17'
     def test_gym_v_branch_fast_forward(self):
         """Publish to the protected v-prefixed branch used by Gym."""
         self.assert_fast_forward("v0.2.0")
+
+    def test_legacy_direct_merge_keeps_original_bump(self):
+        """Publish the legacy temporary branch through the original direct-merge path."""
+        self.env["VERIFY_BUMP"] = "false"
+        source = self.prepare_checkout(RELEASE_BRANCH)
+        self.step("Create and push deployment branch")
+        self.assertNotIn("BUMP_COMMIT", self.env)
+        self.assertEqual(self.env["PR_NUMBER"], "17")
+        bump = self.git(self.remote, "rev-parse", self.env["TMP_BRANCH"])
+        self.assertEqual(self.git(self.remote, "rev-parse", bump + "^"), source)
+        self.step(MERGE)
+        self.assert_cleanup()
+        self.assertEqual(self.git(self.remote, "rev-parse", RELEASE_BRANCH), bump)
+        self.assertEqual(
+            self.git(self.remote, "show", f"{RELEASE_BRANCH}:{PACKAGE_INFO}"),
+            NEXT_VERSION.strip(),
+        )
 
     def assert_create_refused(self):
         """Verify a failed commit check stops before creating a remote topic or PR."""
@@ -256,16 +320,9 @@ fi
         writer = self.publish_writer_commit(
             "notes", "other change\n", "refs/test/independent"
         )
-        self.env.update(BARE_REMOTE=str(self.remote), WRITER_COMMIT=writer)
-        executable(
-            self.runner / ".git/hooks/pre-push",
-            """if [[ ! -e "$RUNNER_TEMP/raced" ]]; then
-  git --git-dir="$BARE_REMOTE" update-ref "refs/heads/$VERSION_BUMP_BRANCH" "$WRITER_COMMIT" "$RELEASE_SHA"
-  touch "$RUNNER_TEMP/raced"
-fi
-""",
-        )
+        self.publication_snapshot(writer, first_fetch_is_stale=True)
         output = self.step(MERGE)
+        self.assertIn("stale info", output)
         self.assertIn("failed on attempt 1", output)
         self.assertIn("succeeded on attempt 2", output)
         self.assertEqual(
@@ -280,6 +337,67 @@ fi
             NEXT_VERSION.strip(),
         )
         self.assert_cleanup()
+
+    def test_related_target_without_release_fails_before_first_merge(self):
+        """Reject a related target whose history omits the selected release file."""
+        self.prepare_bump(RELEASE_BRANCH)
+        self.git(self.writer, "checkout", "--detach", self.env["RELEASE_SHA"] + "^")
+        writer = self.publish_writer_commit("notes", "independent\n", "refs/test/side")
+        self.publication_snapshot(writer, first_fetch_is_stale=False)
+        self.refuse_target_updates()
+        output = self.step(MERGE, succeeds=False)
+        self.assertIn("The release commit is no longer on the target branch.", output)
+        self.assertNotIn("failed on attempt", output)
+        self.assert_unmodified_target(writer)
+        self.assertEqual(
+            self.git(
+                self.remote, "ls-tree", "--name-only", RELEASE_BRANCH, RELEASE_NOTE
+            ),
+            "",
+        )
+
+    def test_stale_lease_rechecks_ancestry_on_retry(self):
+        """Refuse a stale lease even when the advertised tip is an ancestor of the bump."""
+        self.prepare_bump(RELEASE_BRANCH)
+        earlier = self.git(self.writer, "rev-parse", self.env["RELEASE_SHA"] + "^")
+        self.publication_snapshot(earlier, first_fetch_is_stale=True)
+        self.refuse_target_updates()
+        output = self.step(MERGE, succeeds=False)
+        self.assertIn("stale info", output)
+        self.assertIn("failed on attempt 1", output)
+        self.assertIn("The release commit is no longer on the target branch.", output)
+        self.assertNotIn("failed on attempt 2", output)
+        self.assert_unmodified_target(earlier)
+        self.assertEqual(
+            self.git(
+                self.remote, "ls-tree", "--name-only", RELEASE_BRANCH, RELEASE_NOTE
+            ),
+            "",
+        )
+
+    def test_renamed_version_path_cannot_be_written(self):
+        """Reject a clean Git merge that redirects the generated patch to a different path."""
+        self.prepare_bump(RELEASE_BRANCH)
+        moved = "renamed-version.py"
+        self.git(self.writer, "mv", PACKAGE_INFO, moved)
+        self.git(self.writer, "commit", "-m", "Rename version metadata")
+        self.git(self.writer, "push", "origin", RELEASE_BRANCH)
+        writer = self.git(self.writer, "rev-parse", "HEAD")
+        self.refuse_target_updates()
+        output = self.step(MERGE, succeeds=False)
+        self.assertIn(
+            "The target merge changes paths outside the generated version bump.", output
+        )
+        self.assert_unmodified_target(writer)
+        self.assertEqual(
+            self.git(self.remote, "show", f"{RELEASE_BRANCH}:{moved}"), VERSION.strip()
+        )
+        self.assertEqual(
+            self.git(
+                self.remote, "ls-tree", "--name-only", RELEASE_BRANCH, PACKAGE_INFO
+            ),
+            "",
+        )
 
     def test_conflicting_target_fails(self):
         """Leave the concurrently edited version file and target commit intact on conflict."""

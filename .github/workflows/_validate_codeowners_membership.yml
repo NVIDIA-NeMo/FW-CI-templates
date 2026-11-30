@@ -68,6 +68,9 @@ on:
         required: false
         type: string
     secrets:
+      PR_AUTOMATION_SIGNING_KEY:
+        description: Pass the environment-only signing key by name when protected-pr-app is enabled.
+        required: false
       NVIDIA_MANAGEMENT_ORG_PAT:
         description: "Existing credential for callers that use one token for the roster and team lookup"
         required: false

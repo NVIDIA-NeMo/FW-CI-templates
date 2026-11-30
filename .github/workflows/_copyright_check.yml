@@ -16,6 +16,10 @@ name: Copyright check
 on:
   workflow_call:
     inputs:
+      full-tree:
+        description: Check the first ten lines of nonempty Python files except *__init__.py for NVIDIA, MIT or Apache notices.
+        type: boolean
+        default: false
       additional-find-args:
         required: false
         description: 'Command for other File types to search copyright'
@@ -36,17 +40,47 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Check all Python files for license notices
+        if: inputs.full-tree
+        shell: python -I {0}
+        run: |
+          import re
+          from itertools import islice
+          from pathlib import Path
+
+          notice = re.compile(
+              rb"copyright.*NVIDIA CORPORATION|MIT.*licen.e|copyright.*Apache|Apache.*license",
+              re.IGNORECASE | re.DOTALL,
+          )
+          missing = []
+          for path in Path(".").rglob("*.py"):
+              if path.parts[0] == ".git" or path.name.endswith("__init__.py"):
+                  continue
+              if path.is_symlink() or not path.is_file():
+                  continue
+              with path.open("rb") as stream:
+                  header = b"".join(islice(stream, 10))
+                  if header and not notice.search(header):
+                      missing.append(path)
+          if missing:
+              print("Error: Found files with missing copyright:")
+              for path in sorted(missing):
+                  print(f"path= ./{path}")
+              raise SystemExit(1)
+          print("Ok: All (Python) files start with copyright notice")
+
       - name: Validate PR mirror ref
-        if: startsWith(github.ref, 'refs/heads/pull-request/')
+        if: inputs.full-tree == false && startsWith(github.ref, 'refs/heads/pull-request/')
         run: '[[ "$GITHUB_REF_NAME" =~ ^pull-request/[0-9]+$ ]]'
 
       - name: Get PR info
         id: get-pr-info
-        if: startsWith(github.ref, 'refs/heads/pull-request/')
+        if: inputs.full-tree == false && startsWith(github.ref, 'refs/heads/pull-request/')
         uses: nv-gha-runners/get-pr-info@090577647b8ddc4e06e809e264f7881650ecdccf # main
 
       - name: Find changed Python files
         id: changed-files
+        if: inputs.full-tree == false
         env:
           IS_PR: ${{ startsWith(github.ref, 'refs/heads/pull-request/') }}
           BASE_REF: ${{ fromJSON(steps.get-pr-info.outputs.pr-info || '{}').base.ref }}

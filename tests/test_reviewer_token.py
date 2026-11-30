@@ -257,3 +257,26 @@ def test_protected_resolution_precedes_signing_and_keeps_roster_credential_separ
         roster["with"]["github_token"]
         == "${{ secrets.ROSTER_TOKEN || secrets.NVIDIA_MANAGEMENT_ORG_PAT }}"
     )
+
+
+def test_only_protected_mirrors_can_select_rules_from_the_verified_head():
+    """Read the verified commit as data while manual and ordinary callers use default-branch rules."""
+    workflow = yaml.load(
+        (ROOT / ".github/workflows/_suggest_reviewers.yml").read_text(),
+        Loader=yaml.BaseLoader,
+    )
+    option = workflow["on"]["workflow_call"]["inputs"]["use-mirror-codeowners"]
+    assert option["type"] == "boolean" and option["default"] == "false"
+    jobs = workflow["jobs"]
+    assert jobs["suggest-reviewers"]["needs"] == "resolve-pr"
+    steps = {step["name"]: step for step in jobs["suggest-reviewers"]["steps"]}
+    selected = steps["Resolve suggested owners"]
+    assert " ".join(selected["env"]["RULES_REF"].split()) == (
+        "${{ inputs.protected-pr-app && inputs.use-mirror-codeowners && github.event_name == 'workflow_run' "
+        "&& needs.resolve-pr.outputs.head_sha || format('refs/remotes/origin/{0}', github.event.repository.default_branch) }}"
+    )
+    assert '--rules-ref "$RULES_REF"' in selected["run"]
+    assert steps["Checkout calling repo"]["with"] == {"fetch-depth": "0"}
+    helper = steps["Checkout workflow helpers"]["with"]
+    assert helper["repository"] == "${{ job.workflow_repository }}"
+    assert helper["ref"] == "${{ inputs.workflow_ref || job.workflow_sha }}"

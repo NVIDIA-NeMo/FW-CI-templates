@@ -13,8 +13,9 @@
 # limitations under the License.
 #
 # Resolve advisory reviewers using the shared codeowners_suggestions.py resolver.
-# The rules come from the default branch, never the PR head. Matching uses the
-# same micromatch version/options as the former changed-files action. GitLab
+# The rules come from the default branch unless a protected mirror caller opts
+# into rules from its verified commit. Matching uses the same micromatch
+# version/options as the former changed-files action. GitLab
 # uses this resolver too; only the provider-specific request adapter differs.
 # Suggestions do not become required reviews. Enforced CODEOWNERS rules remain
 # GitHub-native, and duplicate suggestions are suppressed per changed file.
@@ -57,6 +58,11 @@ on:
     inputs:
       protected-pr-app:
         description: Use the default-branch caller and the main-only pr-automation environment
+        required: false
+        type: boolean
+        default: false
+      use-mirror-codeowners:
+        description: Read advisory rules from the verified mirror commit on protected workflow_run events.
         required: false
         type: boolean
         default: false
@@ -254,12 +260,14 @@ jobs:
 
       - name: Resolve suggested owners
         env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RULES_REF: >-
+            ${{ inputs.protected-pr-app && inputs.use-mirror-codeowners && github.event_name == 'workflow_run'
+                && needs.resolve-pr.outputs.head_sha || format('refs/remotes/origin/{0}', github.event.repository.default_branch) }}
           BASE_SHA: ${{ needs.resolve-pr.outputs.base_sha }}
           HEAD_SHA: ${{ needs.resolve-pr.outputs.head_sha }}
         run: |
           python3 ci-templates/.github/scripts/resolve_review_suggestions.py \
-            --rules-ref "refs/remotes/origin/$DEFAULT_BRANCH" \
+            --rules-ref "$RULES_REF" \
             --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" \
             --output suggested-reviewers.json
 

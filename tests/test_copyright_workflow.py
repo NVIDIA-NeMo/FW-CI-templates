@@ -4,6 +4,7 @@
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -154,3 +155,126 @@ def test_legacy_filename_globs_preserve_quoted_patterns(tmp_path):
     assert "4 file(s) missing copyright header" in checked.stdout
     for name in ("example a.py", "example b.py", "module[1].py", "bracket*.py"):
         assert f"Header missing: {name!r}" in checked.stdout
+
+
+def test_full_tree_runs_independently_of_changed_python_files():
+    """Keep full-tree consumers independent of PR metadata, merges and Git diffs."""
+    workflow = yaml.load(
+        (ROOT / "workflows/_copyright_check.yml").read_text(), Loader=yaml.BaseLoader
+    )
+    option = workflow["on"]["workflow_call"]["inputs"]["full-tree"]
+    assert option["type"] == "boolean"
+    assert option["default"] == "false"
+    full_tree = next(step for step in STEPS if step.get("if") == "inputs.full-tree")
+    assert full_tree["shell"] == "python -I {0}"
+    changed = next(step for step in STEPS if step.get("id") == "changed-files")
+    assert changed["if"] == "inputs.full-tree == false"
+    for step in STEPS:
+        if step.get("id") == "get-pr-info" or step["name"] == "Validate PR mirror ref":
+            assert step["if"].startswith("inputs.full-tree == false && ")
+    for step in STEPS[-2:]:
+        assert step["if"] == "steps.changed-files.outputs.file_list != ''"
+
+
+def full_tree_check(checkout):
+    """Run the shipped isolated Python step on a checkout."""
+    script = next(step["run"] for step in STEPS if step.get("if") == "inputs.full-tree")
+    return subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        cwd=checkout,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_full_tree_accepts_legacy_notices_and_reports_untouched_files(tmp_path):
+    """Check the full-tree notice policy even when the only staged change is a README."""
+    fixtures = {
+        "clevr.py": "## Copyright (c) 2026, NVIDIA CORPORATION.\n",
+        "download_swe_images.py": "\n" * 8
+        + "# Copyright (c) 2026 NVIDIA CORPORATION\n",
+        "package/upstream.py": "# MIT License\n",
+        "package/apache.py": "# Apache\n# License\n",
+        "package/at_limit.py": "\n" * 9 + "# Copyright from Apache Contributors\n",
+        "package/__init__.py": "pass\n",
+        "MIT-License/foreign.py": "pass\n",
+        "copyright-from-apache.py": "pass\n",
+        "copyright-external.py": "# NVIDIA CORPORATION\n",
+        "module with spaces.py": "# MIT License\n",
+        "literal*.py": "# MIT License\n",
+        "package/sub__init__.py": "pass\n",
+        "notice.txt": "plain\n",
+        "package/unchanged.py": "missing\n",
+        "package/late.py": "\n" * 10 + "# MIT License\n",
+        "wrong header.py": "missing\n",
+        "wrong\nheader.py": "missing\n",
+    }
+    for name, content in fixtures.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    ignored_directory = tmp_path / ".git"
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (ignored_directory / "ignored.py").write_text("pass\n")
+    (tmp_path / "symlink.py").symlink_to(tmp_path / "notice.txt")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    baseline = subprocess.check_output(
+        ["git", "write-tree"], cwd=tmp_path, text=True
+    ).strip()
+    (tmp_path / "README.md").write_text("docs only\n")
+    subprocess.run(["git", "add", "README.md"], cwd=tmp_path, check=True)
+    assert subprocess.check_output(
+        ["git", "diff", "--cached", "--name-only", baseline], cwd=tmp_path, text=True
+    ).splitlines() == ["README.md"]
+    result = full_tree_check(tmp_path)
+    assert result.returncode == 1
+    assert set(result.stdout.splitlines()[1:]) == {
+        "path= ./package/unchanged.py",
+        "path= ./package/late.py",
+        "path= ./wrong header.py",
+        r"path= ./wrong\nheader.py",
+    }
+    for name in (
+        "package/unchanged.py",
+        "package/late.py",
+        "wrong header.py",
+        "wrong\nheader.py",
+    ):
+        (tmp_path / name).write_text("# MIT License\n")
+    result = full_tree_check(tmp_path)
+    assert result.returncode == 0
+    assert result.stdout == "Ok: All (Python) files start with copyright notice\n"
+
+
+@pytest.mark.parametrize("names", [("a.py", "z.py"), ("pkg/a.py", "z.py")])
+@pytest.mark.parametrize(
+    "contents, missing",
+    [
+        ((b"", b""), (0, 1)),
+        ((b"", b"# MIT License\n"), ()),
+        ((b"# MIT License\n", b""), (1,)),
+        ((b"pass", b"# MIT License\n"), ()),
+        ((b"# MIT License", b"pass\n"), ()),
+        ((b"pass", b"pass\n"), (0, 1)),
+        ((b"pass\t", b"# MIT License\n"), (0,)),
+    ],
+)
+def test_full_tree_record_boundaries(tmp_path, names, contents, missing):
+    """Preserve find's record boundaries and identify every member of a failed record."""
+    for name in names:
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.touch()
+    traversal = subprocess.check_output(
+        ["find", ".", "-type", "f", "-print0"], cwd=tmp_path
+    )
+    paths = [os.fsdecode(path) for path in traversal.split(b"\0") if path]
+    assert len(paths) == len(contents)
+    for name, content in zip(paths, contents, strict=True):
+        (tmp_path / name).write_bytes(content)
+
+    result = full_tree_check(tmp_path)
+    assert result.returncode == int(bool(missing)), result.stderr
+    assert set(result.stdout.splitlines()[1:]) == {
+        f"path= {paths[index]}" for index in missing
+    }

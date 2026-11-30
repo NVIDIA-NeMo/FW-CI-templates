@@ -25,6 +25,7 @@ from codeowners_suggestions import (
     pattern_covers,
     read_file_at_ref,
     resolve_last_match_per_file,
+    suggested_owners,
     to_glob,
 )
 
@@ -173,6 +174,23 @@ class ReadFileAtRefTests(unittest.TestCase):
             f.write(text)
         self.git("add", ".github/CODEOWNERS")
         self.git("commit", "-q", "-m", "update")
+
+    def test_mirror_rules_match_the_reviewed_commit(self):
+        """A vetted head can remove a suggestion while main and the working tree keep it."""
+        self.commit_codeowners("# suggest: /.github/ @example/ci-reviewers\n")
+        base = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        self.git("checkout", "-q", "-b", "pull-request/2")
+        os.makedirs(".github/workflows")
+        with open(".github/workflows/ci.yml", "w", encoding="utf-8") as workflow:
+            workflow.write("name: example\n")
+        self.git("add", ".github/workflows/ci.yml")
+        self.commit_codeowners("# no advisory rules\n")
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        self.git("checkout", "-q", "main")
+        changed = changed_files(base, head)
+        self.assertIn(".github/workflows/ci.yml", changed)
+        self.assertEqual(suggested_owners(read_file_at_ref(head, ".github/CODEOWNERS"), changed), [])
+        self.assertEqual(suggested_owners(read_file_at_ref(base, ".github/CODEOWNERS"), changed), ["@example/ci-reviewers"])
 
     def test_reads_committed_content_not_working_tree(self):
         self.commit_codeowners("# suggest: /a/ @base-owner\n")

@@ -183,11 +183,17 @@ def _run(command: list[str], *, input: str | None = None) -> list:
     if result.returncode:
         raise RuntimeError(f"failed (exit {result.returncode}): {' '.join(command)}\n{result.stderr.strip()}")
     decoder, remaining, pages = json.JSONDecoder(), result.stdout.strip(), []
-    while remaining:
-        value, offset = decoder.raw_decode(remaining)
-        pages.append(value)
-        remaining = remaining[offset:].lstrip()
-    return [item for page in pages for item in (page if isinstance(page, list) else [page])]
+    try:
+        while remaining:
+            value, offset = decoder.raw_decode(remaining)
+            pages.append(value)
+            remaining = remaining[offset:].lstrip()
+    except ValueError:
+        raise RuntimeError(f"invalid JSON from: {' '.join(command)}") from None
+    items = [item for page in pages for item in (page if isinstance(page, list) else [page])]
+    if not all(isinstance(item, dict) for item in items):
+        raise RuntimeError(f"unexpected payload shape from: {' '.join(command)}")
+    return items
 
 
 @functools.cache
@@ -207,11 +213,14 @@ def github_team_usernames(team: str) -> Members:
     members = _run(["gh", "api", "--paginate", f"orgs/{organization}/teams/{slug}/members?per_page=100"])
     usernames, problems = set(), []
     for member in members:
-        username = verified_username(member["login"], organization)
+        login = member.get("login")
+        if not isinstance(login, str):
+            raise RuntimeError(f"GitHub team member without a login in {team}: {member!r}")
+        username = verified_username(login, organization)
         if username:
             usernames.add(username)
         else:
-            problems.append(f"cannot map GitHub login {member['login']} (no verified {EMAIL_DOMAIN} email)")
+            problems.append(f"cannot map GitHub login {login} (no verified {EMAIL_DOMAIN} email)")
     return usernames, problems
 
 
@@ -221,12 +230,15 @@ def gitlab_group_usernames(group: str, hostname: str) -> Members:
     members = _run(["glab", "api", "--hostname", hostname, "--paginate", f"groups/{path}/members?per_page=100"])
     usernames, problems = set(), []
     for member in members:
+        username = member.get("username")
+        if not isinstance(username, str):
+            raise RuntimeError(f"GitLab group member without a username in {group}: {member!r}")
         if member.get("state", "active") != "active":
             continue
         if member.get("access_level", 0) >= DEVELOPER:
-            usernames.add(member["username"])
+            usernames.add(username)
         else:
-            problems.append(f"{member['username']} has access level {member.get('access_level')} (below Developer)")
+            problems.append(f"{username} has access level {member.get('access_level')} (below Developer)")
     return usernames, problems
 
 
@@ -283,7 +295,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         gitlab_text = args.gitlab_file.read_text(encoding="utf-8")
         diff = check(github_text, team_map, gitlab_text, include_suggested=args.include_suggested)
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+    except (OSError, ValueError, RuntimeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
     if diff:

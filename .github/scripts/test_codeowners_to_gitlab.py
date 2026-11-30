@@ -102,6 +102,12 @@ class TranslateTests(unittest.TestCase):
     def test_suggested_owners_are_not_required_to_map_when_dropped(self):
         self.assertIn("/x @grp/sec", translate("/x @org/sec\n# suggest: /y @org/nobody", {"@org/sec": "@grp/sec"}))
 
+    def test_included_suggested_owners_must_map_and_empty_section_is_omitted(self):
+        with self.assertRaisesRegex(ValueError, "owners without a GitLab mapping: @org/nobody"):
+            translate("/x @org/sec\n# suggest: /y @org/nobody", {"@org/sec": "@grp/sec"}, include_suggested=True)
+        out = translate("/x @org/sec\n", {"@org/sec": "@grp/sec"}, include_suggested=True)
+        self.assertEqual(out, HEADER + "\n/x @grp/sec\n/x/ @grp/sec\n")
+
     def test_check_reports_drift_and_accepts_current_file(self):
         self.assertEqual(check(GITHUB, MAP, EXPECTED), "")
         diff = check(GITHUB, MAP, EXPECTED.replace("@grp/sec @grp/maint", "@grp/sec"))
@@ -111,7 +117,7 @@ class TranslateTests(unittest.TestCase):
 class MembershipTests(unittest.TestCase):
     def test_missing_unmapped_and_ineligible_members_are_reported(self):
         github = {"@org/sec": ({"Ann", "bob"}, ["cannot map GitHub login ghost (no verified @nvidia.com email)"])}
-        gitlab = {"@grp/sec": ({"ann", "zed"}, ["rep has access level 20 (below Developer)"])}
+        gitlab = {"@grp/sec": ({"ANN", "zed"}, ["rep has access level 20 (below Developer)"])}
         problems = membership_problems(MAP, lambda t: github.get(t, (set(), [])), lambda g: gitlab.get(g, (set(), [])))
         self.assertEqual(
             problems,
@@ -159,6 +165,17 @@ class FetcherTests(unittest.TestCase):
         with patch("codeowners_to_gitlab.subprocess.run", side_effect=subprocess.TimeoutExpired("gh", 120)):
             with self.assertRaisesRegex(RuntimeError, "timed out"):
                 _run(["gh", "api", "x"])
+        one = subprocess.CompletedProcess([], 0, stdout='{"data": {"user": null}}\n', stderr="")
+        with patch("codeowners_to_gitlab.subprocess.run", return_value=one):
+            self.assertEqual(_run(["gh", "api", "graphql"]), [{"data": {"user": None}}])
+        empty = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        with patch("codeowners_to_gitlab.subprocess.run", return_value=empty):
+            self.assertEqual(_run(["gh", "api", "x"]), [])
+        for stdout, message in (('[{"login": ', "invalid JSON"), ("[1, 2]", "unexpected payload shape")):
+            broken = subprocess.CompletedProcess([], 0, stdout=stdout, stderr="")
+            with patch("codeowners_to_gitlab.subprocess.run", return_value=broken):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    _run(["gh", "api", "x"])
 
     def test_github_team_usernames_maps_verified_emails_once_and_reports_the_rest(self):
         emails = {

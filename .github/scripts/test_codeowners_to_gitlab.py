@@ -283,6 +283,20 @@ class CliTests(unittest.TestCase):
             (root / "map.json").write_text(json.dumps({**MAP, "@org/sec": ""}))
             code, out = self.run_cli("generate", str(root / "github"), str(root / "map.json"))
             self.assertEqual((code, out), (2, ""), "no partial output for a malformed map")
+            for dup in (
+                '{"@org/sec": "@grp/sec", "@org/sec": "@grp/other"}',
+                '{"@org/sec": "@grp/other", "@org/sec": "@grp/sec"}',
+            ):
+                (root / "map.json").write_text(dup)
+                code, out = self.run_cli("generate", str(root / "github"), str(root / "map.json"))
+                self.assertEqual((code, out), (2, ""), "a repeated JSON key is ambiguous")
+                (root / "gitlab").write_text(EXPECTED)
+                self.assertEqual(
+                    self.run_cli("check", str(root / "github"), str(root / "map.json"), str(root / "gitlab"))[0], 2
+                )
+                with patch("codeowners_to_gitlab.github_team_usernames") as teams:
+                    self.assertEqual(self.run_cli("members", str(root / "map.json"), "--gitlab-host", "h")[0], 2)
+                teams.assert_not_called()
 
     def test_members_cli_reports_problems_and_exit_code(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -264,11 +264,14 @@ def gitlab_group_usernames(group: str, hostname: str) -> Members:
 
 def load_team_map(path: Path) -> dict[str, str]:
     """Read the consumer's team map and reject anything but a string-to-string object of @mentions."""
-    team_map = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(team_map, dict) or not all(
-        isinstance(k, str) and isinstance(v, str) for k, v in team_map.items()
-    ):
+    pairs: list = []
+    team_map = json.loads(
+        path.read_text(encoding="utf-8"), object_pairs_hook=lambda items: pairs.extend(items) or dict(items)
+    )
+    if not isinstance(team_map, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in pairs):
         raise ValueError(f"{path}: team map must be a JSON object of GitHub mention -> GitLab mention")
+    if len(pairs) != len(team_map):  # JSON decoding keeps only the last of repeated keys; refuse the ambiguity
+        raise ValueError(f"{path}: team map repeats a key; keep one entry per GitHub mention")
     validate_team_map(team_map)
     return team_map
 

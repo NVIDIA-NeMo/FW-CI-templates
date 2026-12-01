@@ -310,6 +310,10 @@ def test_protected_resolution_precedes_signing_and_keeps_roster_credential_separ
 
     verifier = "$/.github/actions/verify-review-context"
     review = jobs("_suggest_reviewers.yml")
+    assert review["resolve-pr"]["permissions"] == {
+        "contents": "read",
+        "pull-requests": "read",
+    }
     initial = review["resolve-pr"]["steps"]
     assert (
         initial[0]["run"].endswith("exit 1\n")

@@ -67,6 +67,9 @@ class PatternTests(unittest.TestCase):
     def test_inner_slash_anchors_to_the_root_like_github(self):
         self.assertEqual(gitlab_patterns("docs/api/"), ["/docs/api/"])
         self.assertEqual(gitlab_patterns("nemo_gym/cli.py"), ["/nemo_gym/cli.py", "/nemo_gym/cli.py/"])
+        self.assertEqual(gitlab_patterns("**/docs/"), ["**/docs/"], "a complete **/ component stays unanchored")
+        self.assertEqual(gitlab_patterns("**foo/bar/"), ["/**foo/bar/"], "a bare ** glob is an ordinary component")
+        self.assertEqual(gitlab_patterns("***foo/bar"), ["/***foo/bar", "/***foo/bar/"])
 
     def test_trailing_globstar_becomes_directory_form(self):
         self.assertEqual(gitlab_patterns("/docs/**"), ["/docs/"])
@@ -85,6 +88,12 @@ class TranslateTests(unittest.TestCase):
         out = translate("/x @ORG/SEC # note", {"@org/sec": "@grp/sec"})
         self.assertIn("/x @grp/sec\n/x/ @grp/sec\n", out)
         self.assertNotIn("#", out.replace(HEADER, ""))
+
+    def test_malformed_map_values_are_refused_before_anything_is_rendered(self):
+        for value in ("", "# comment", "@grp/sec\n* @grp/maint", "grp/sec", "@grp sec", "@grp/"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "single @user or @group/path mentions"):
+                translate("/secret/ @org/sec", {"@org/sec": value})
+        self.assertIn("/secret/ @grp/sub.group-1", translate("/secret/ @org/sec", {"@org/sec": "@grp/sub.group-1"}))
 
     def test_unmapped_owner_is_refused(self):
         with self.assertRaisesRegex(ValueError, "owners without a GitLab mapping: @org/unknown"):
@@ -129,12 +138,17 @@ class MembershipTests(unittest.TestCase):
         )
 
     def test_strict_mode_unions_every_team_mapped_to_one_group(self):
-        team_map = {"@org/a": "@grp/shared", "@org/b": "@grp/shared"}
+        team_map = {"@org/a": "@grp/shared", "@org/b": "@GRP/shared"}
         github = {"@org/a": ({"ann"}, []), "@org/b": ({"bob"}, [])}
         gitlab = {"@grp/shared": ({"ann", "bob", "zed"}, [])}
         strict = membership_problems(team_map, github.__getitem__, gitlab.__getitem__, strict=True)
         self.assertEqual(strict, ["@grp/shared: extra zed (on none of @org/a @org/b)"])
         self.assertEqual(membership_problems(team_map, github.__getitem__, gitlab.__getitem__), [])
+        gitlab = {"@grp/shared": ({"ann"}, [])}
+        self.assertEqual(
+            membership_problems(team_map, github.__getitem__, gitlab.__getitem__),
+            ["@grp/shared: missing bob (on @org/b)"],
+        )
 
     def test_user_entries_in_the_map_are_not_teams(self):
         calls = []
@@ -244,6 +258,10 @@ class CliTests(unittest.TestCase):
             self.assertEqual(self.run_cli("generate", str(root / "absent"), str(root / "map.json"))[0], 2)
             (root / "map.json").write_text("[1, 2]")
             self.assertEqual(self.run_cli("generate", str(root / "github"), str(root / "map.json"))[0], 2)
+            (root / "github").write_text(GITHUB)
+            (root / "map.json").write_text(json.dumps({**MAP, "@org/sec": ""}))
+            code, out = self.run_cli("generate", str(root / "github"), str(root / "map.json"))
+            self.assertEqual((code, out), (2, ""), "no partial output for a malformed map")
 
     def test_members_cli_reports_problems_and_exit_code(self):
         with tempfile.TemporaryDirectory() as directory:

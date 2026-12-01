@@ -32,6 +32,7 @@ import argparse
 import difflib
 import functools
 import json
+import re
 import subprocess
 import sys
 from collections import defaultdict
@@ -45,6 +46,7 @@ HEADER = "# GENERATED from .github/CODEOWNERS by codeowners_to_gitlab.py -- do n
 EMAIL_DOMAIN = "@nvidia.com"
 DEVELOPER = 30
 Members = tuple[set[str], list[str]]  # usernames, problems
+MENTION = re.compile(r"^@[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$")  # @user or @group/sub/group
 
 
 def gitlab_patterns(pattern: str) -> list[str]:
@@ -56,7 +58,8 @@ def gitlab_patterns(pattern: str) -> list[str]:
     matching except where handled here:
 
     - a pattern with a slash inside is anchored to the root on GitHub but not on
-      GitLab, so a leading ``/`` is added;
+      GitLab, so a leading ``/`` is added unless it already starts with ``/`` or
+      with a complete ``**/`` component;
     - a pattern without a trailing ``/`` may name a directory (``/src``,
       ``/conf.d``, ``/benchmarks/larp*``), whose contents GitHub owns and GitLab
       does not, so a ``pattern/`` companion line is always added. For a real file
@@ -66,7 +69,7 @@ def gitlab_patterns(pattern: str) -> list[str]:
     """
     if pattern.startswith("!") or "[" in pattern or "]" in pattern:
         raise ValueError(f"pattern {pattern!r}: negation and character classes are not CODEOWNERS syntax")
-    if "/" in pattern.rstrip("/") and not pattern.startswith(("/", "**")):
+    if "/" in pattern.rstrip("/") and not pattern.startswith(("/", "**/")):
         pattern = "/" + pattern
     if pattern == "*" or pattern.endswith(("/", "/*")):
         return [pattern]
@@ -97,6 +100,7 @@ def translate(github_text: str, team_map: dict[str, str], *, include_suggested: 
         ValueError: An owner has no mapping, a line has no owners, or a pattern
             is not CODEOWNERS syntax.
     """
+    validate_team_map(team_map)
     parsed = parse_codeowners(github_text)
     mapping = {github.casefold(): gitlab for github, gitlab in team_map.items()}
     kinds = ["enforced_rules"] + (["suggest_rules"] if include_suggested else [])
@@ -152,10 +156,11 @@ def membership_problems(
     Returns:
         One line per problem, grouped by GitLab group; empty when the groups satisfy the policy.
     """
-    teams_by_group: dict[str, list[str]] = defaultdict(list)
+    teams_by_group: dict[str, list[str]] = defaultdict(list)  # keyed by the group's first spelling
+    spelling: dict[str, str] = {}
     for team, group in sorted(team_map.items()):
         if "/" in team:
-            teams_by_group[group].append(team)
+            teams_by_group[spelling.setdefault(group.casefold(), group)].append(team)
     problems = []
     for group, teams in sorted(teams_by_group.items()):
         actual, group_problems = gitlab_members(group)
@@ -243,13 +248,21 @@ def gitlab_group_usernames(group: str, hostname: str) -> Members:
 
 
 def load_team_map(path: Path) -> dict[str, str]:
-    """Read the consumer's team map and reject anything but a string-to-string object."""
+    """Read the consumer's team map and reject anything but a string-to-string object of @mentions."""
     team_map = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(team_map, dict) or not all(
         isinstance(k, str) and isinstance(v, str) for k, v in team_map.items()
     ):
         raise ValueError(f"{path}: team map must be a JSON object of GitHub mention -> GitLab mention")
+    validate_team_map(team_map)
     return team_map
+
+
+def validate_team_map(team_map: dict[str, str]) -> None:
+    """Every key and value must be one well-formed @mention; a malformed value would corrupt the generated file."""
+    bad = [f"{k!r} -> {v!r}" for k, v in team_map.items() if not (MENTION.match(k) and MENTION.match(v))]
+    if bad:
+        raise ValueError(f"team map entries must be single @user or @group/path mentions: {', '.join(bad)}")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

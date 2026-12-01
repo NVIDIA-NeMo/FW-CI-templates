@@ -105,19 +105,39 @@ def pull_request_api():
         parser.add_argument("api", choices=["api"])
         parser.add_argument("endpoint")
         parser.add_argument("--method", "-X", default="GET")
-        parser.add_argument("-f", default="")
+        parser.add_argument("-f", action="append", default=[])
+        parser.add_argument("-F", action="append", default=[])
         parser.add_argument("--silent", action="store_true")
         call = parser.parse_args(args)
+        if call.endpoint == f"repos/{env['GITHUB_REPOSITORY']}/pulls":
+            query = dict(field.split("=", 1) for field in call.f + call.F)
+            owner, branch = query["head"].split(":", 1)
+            assert (
+                call.method == "GET" and owner == env["GITHUB_REPOSITORY"].split("/")[0]
+            )
+            assert (query["state"], query["per_page"]) == ("all", "2")
+            matches = [
+                {"number": pr["number"], "head": {"sha": pr["head"]["sha"]}}
+                for pr in records
+                if pr["head"]["ref"] == branch
+                and ("base" not in query or pr["base"]["ref"] == query["base"])
+            ]
+            print(json.dumps(matches[:2]))
+            return
         number = int(call.endpoint.split("/")[-1])
         assert call.endpoint == f"repos/{env['GITHUB_REPOSITORY']}/pulls/{number}"
         pr = records[number - 17]
         if call.method == "PATCH":
             assert (
-                call.f == "state=closed" and pr["state"] == "open" and not pr["merged"]
+                call.f == ["state=closed"]
+                and pr["state"] == "open"
+                and not pr["merged"]
             )
             pr["state"] = "closed"
         else:
             assert call.method == "GET"
+            if env.get("LOSE_OPEN_CONFIRMATION") == "true" and pr["state"] == "open":
+                sys.exit("HTTP 503 reading the new open bump PR")
             candidate = pr["head"]["sha"]
             ancestor = subprocess.run(
                 [
@@ -142,6 +162,9 @@ def pull_request_api():
                     merge_commit_sha=candidate,
                     merged_by={"type": "User", "login": "fixture-admin"},
                 )
+                if env.get("LOSE_MERGE_CONFIRMATION") == "true":
+                    state_path.write_text(json.dumps(records))
+                    sys.exit("HTTP 503 reading the just-merged bump PR")
             if env.get("MISMATCH_RECEIPT") == "true" and pr["merged"]:
                 pr["merge_commit_sha"] = "0" * 40
             if pr["merged"] and env.get("RECEIPT_SNAPSHOT"):
@@ -196,6 +219,7 @@ class ReleaseVersionBranchTests(unittest.TestCase):
             "GIT_COMMITTER_NAME": "Test Actor",
             "GIT_COMMITTER_EMAIL": "test@example.invalid",
             "GITHUB_RUN_ID": self.runner.name,
+            "GITHUB_RUN_ATTEMPT": "1",
             "GITHUB_ENV": str(self.root / "github-env"),
             "GITHUB_OUTPUT": str(self.root / "github-output"),
             "GITHUB_STEP_SUMMARY": str(self.root / "summary"),
@@ -534,6 +558,252 @@ fi
         self.assertEqual(
             record["merged_by"], {"type": "User", "login": "fixture-admin"}
         )
+
+    def land_without_confirmation(self, *, advance=False, race=False):
+        """Lose the first PR read after a real target push and complete scratch cleanup."""
+        self.prepare_bump(RELEASE_BRANCH)
+        if advance:
+            self.publish_writer_commit("before", "before bump\n", RELEASE_BRANCH)
+        if race:
+            advanced = self.publish_writer_commit(
+                "notes", "concurrent\n", "refs/test/concurrent"
+            )
+            self.publication_snapshot(advanced, first_fetch_is_stale=True)
+        self.env["LOSE_MERGE_CONFIRMATION"] = "true"
+        self.assertIn("HTTP 503", self.apply(succeeds=False))
+        del self.env["LOSE_MERGE_CONFIRMATION"]
+        (record,) = [pr for pr in json.loads(self.records.read_text()) if pr["merged"]]
+        landed = self.git(self.remote, "rev-parse", RELEASE_BRANCH)
+        self.assertEqual(record["merge_commit_sha"], landed)
+        self.assertEqual(
+            self.git(self.remote, "for-each-ref", "refs/heads/deploy-release"), ""
+        )
+        return landed
+
+    def start_fresh_runner(self):
+        """Regenerate the bump from the release SHA in a fresh checkout and runner environment."""
+        first_bump = self.env.pop("BUMP_COMMIT")
+        attempt = int(self.env["GITHUB_RUN_ATTEMPT"]) + 1
+        self.root = self.root / "fresh-job"
+        self.root.mkdir()
+        self.runner = self.root / self.env["GITHUB_RUN_ID"]
+        self.env.update(
+            RUNNER_TEMP=str(self.root),
+            GITHUB_RUN_ATTEMPT=str(attempt),
+            GITHUB_ENV=str(self.root / "env"),
+            GITHUB_OUTPUT=str(self.root / "output"),
+            GITHUB_STEP_SUMMARY=str(self.root / "summary"),
+            GIT_COMMITTER_DATE=f"@{1_000_000_000 + attempt} +0000",
+        )
+        self.git(self.root, "clone", "--no-local", str(self.remote), str(self.runner))
+        self.git(self.runner, "checkout", "--detach", self.env["RELEASE_SHA"])
+        self.step("Bump version(s)")
+        self.step("Create and push deployment branch")
+        self.assertNotEqual(self.env["BUMP_COMMIT"], first_bump)
+
+    def replay_from_fresh_runner(self, *, succeeds):
+        """Check that a fresh job reconciles the existing PR state without a target or branch update."""
+        records = json.loads(self.records.read_text())
+        refs = self.git(self.remote, "for-each-ref")
+        self.start_fresh_runner()
+        self.refuse_target_updates()
+        self.apply(succeeds=succeeds)
+        self.assertFalse((self.root / "unexpected-update").exists())
+        self.assertEqual(self.git(self.remote, "for-each-ref"), refs)
+        self.assertEqual(json.loads(self.records.read_text()), records)
+
+    def test_fresh_job_recovers_confirmation_after_target_push(self):
+        """A retry confirms the original merged PR even after its branch was deleted."""
+        self.land_without_confirmation()
+        self.replay_from_fresh_runner(succeeds=True)
+
+    def test_fresh_job_reconfirms_successful_bump(self):
+        """A full repeat of a successful bump confirms the existing merge with no further updates."""
+        self.prepare_bump(RELEASE_BRANCH)
+        self.apply()
+        self.replay_from_fresh_runner(succeeds=True)
+
+    def test_fresh_job_recovers_landed_replacement_pr(self):
+        """A race may leave an earlier closed PR before the actual merged replacement."""
+        self.land_without_confirmation(race=True)
+        superseded, landed = json.loads(self.records.read_text())
+        self.assertEqual((superseded["state"], superseded["merged"]), ("closed", False))
+        self.assertEqual((landed["state"], landed["merged"]), ("closed", True))
+        self.replay_from_fresh_runner(succeeds=True)
+
+    def test_fresh_jobs_survive_an_orphaned_scratch_ref(self):
+        """After a refused PR create, retain the original scratch ref and publish exactly once on retry."""
+        first = self.prepare_bump(RELEASE_BRANCH)
+        self.env["REJECT_PR_CREATE"] = "true"
+        self.assertIn("Could not verify a unique bump PR", self.apply(succeeds=False))
+        del self.env["REJECT_PR_CREATE"]
+        self.assertEqual(json.loads(self.records.read_text()), [])
+        orphan = self.git(
+            self.remote,
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/deploy-release",
+        )
+        self.start_fresh_runner()
+        self.apply()
+        (record,) = json.loads(self.records.read_text())
+        self.assertTrue(record["merged"])
+        self.assertEqual(
+            self.git(self.remote, "rev-parse", RELEASE_BRANCH),
+            record["merge_commit_sha"],
+        )
+        self.assertEqual(self.git(self.remote, "rev-parse", orphan), first)
+        self.replay_from_fresh_runner(succeeds=True)
+
+    def test_fresh_job_resumes_authenticated_open_pr(self):
+        """A new runner can finish the original App-opened PR after losing its initial confirmation."""
+        first = self.prepare_bump(RELEASE_BRANCH)
+        self.env["LOSE_OPEN_CONFIRMATION"] = "true"
+        self.assertIn(
+            "HTTP 503 reading the new open bump PR", self.apply(succeeds=False)
+        )
+        del self.env["LOSE_OPEN_CONFIRMATION"]
+        (opened,) = json.loads(self.records.read_text())
+        self.assertEqual((opened["state"], opened["merged"]), ("open", False))
+        self.assertEqual(
+            self.git(self.remote, "rev-parse", RELEASE_BRANCH), self.env["RELEASE_SHA"]
+        )
+        self.assertEqual(
+            self.git(self.remote, "rev-parse", opened["head"]["ref"]), first
+        )
+        self.start_fresh_runner()
+        self.apply()
+        (landed,) = json.loads(self.records.read_text())
+        self.assertEqual(landed["number"], opened["number"])
+        self.assertTrue(landed["merged"])
+        self.assertEqual(landed["merge_commit_sha"], first)
+        self.assertEqual(self.git(self.remote, "rev-parse", RELEASE_BRANCH), first)
+        self.assertEqual(
+            self.git(self.remote, "for-each-ref", "refs/heads/deploy-release"), ""
+        )
+
+    def test_fresh_job_refuses_ambiguous_native_pr_records(self):
+        """Two native PRs for one immutable run topic cannot establish a unique receipt."""
+        self.land_without_confirmation()
+        (record,) = json.loads(self.records.read_text())
+        self.records.write_text(
+            json.dumps([record, record | {"number": record["number"] + 1}])
+        )
+        self.replay_from_fresh_runner(succeeds=False)
+
+    def test_fresh_job_recovers_with_advances_before_and_after_the_bump(self):
+        """Preserve independent changes on each side of the original linear bump."""
+        self.land_without_confirmation(advance=True)
+        self.git(self.writer, "pull", "--ff-only")
+        self.publish_writer_commit("after", "after bump\n", RELEASE_BRANCH)
+        self.replay_from_fresh_runner(succeeds=True)
+
+    def test_fresh_job_refuses_reverted_bump(self):
+        """A merged PR cannot authorize reapplying an intentionally reverted bump."""
+        landed = self.land_without_confirmation()
+        self.git(self.writer, "pull", "--ff-only")
+        self.git(self.writer, "revert", "--no-edit", landed)
+        self.git(self.writer, "push", "origin", RELEASE_BRANCH)
+        self.replay_from_fresh_runner(succeeds=False)
+
+    def test_fresh_job_refuses_rewound_target(self):
+        """Leave a rewritten target at the release source when the merged commit is gone."""
+        landed = self.land_without_confirmation()
+        self.git(
+            self.remote,
+            "update-ref",
+            f"refs/heads/{RELEASE_BRANCH}",
+            self.env["RELEASE_SHA"],
+            landed,
+        )
+        self.replay_from_fresh_runner(succeeds=False)
+
+    def test_fresh_job_refuses_unrelated_commit_with_identical_version(self):
+        """Equal version bytes cannot certify a merged PR whose recorded commit is unreachable."""
+        landed = self.land_without_confirmation()
+        other = self.publish_writer_commit(
+            PACKAGE_INFO, NEXT_VERSION, "refs/test/lookalike"
+        )
+        self.git(
+            self.remote, "update-ref", f"refs/heads/{RELEASE_BRANCH}", other, landed
+        )
+        self.replay_from_fresh_runner(succeeds=False)
+
+    def test_fresh_job_refuses_changed_version_mode(self):
+        """An executable-mode change after publication invalidates the original bump."""
+        self.land_without_confirmation()
+        self.git(self.writer, "pull", "--ff-only")
+        (self.writer / PACKAGE_INFO).chmod(0o755)
+        self.git(self.writer, "commit", "-am", "Change version file mode")
+        self.git(self.writer, "push", "origin", RELEASE_BRANCH)
+        self.replay_from_fresh_runner(succeeds=False)
+
+    def test_fresh_job_refuses_a_different_release_with_the_same_version(self):
+        """A run's receipt must match the selected release source, even when version values coincide."""
+        self.land_without_confirmation()
+        self.env["RELEASE_SHA"] = self.git(
+            self.writer, "rev-parse", self.env["RELEASE_SHA"] + "^"
+        )
+        self.replay_from_fresh_runner(succeeds=False)
+
+    def test_fresh_job_refuses_another_runs_receipt(self):
+        """A different workflow run on exactly the same selected commit owns no prior receipt."""
+        self.land_without_confirmation()
+        self.env["GITHUB_RUN_ID"] = "456"
+        self.replay_from_fresh_runner(succeeds=False)
+
+    def test_fresh_job_refuses_foreign_app_receipt(self):
+        """A PR on the expected head and base still needs the authenticated release App opener."""
+        self.land_without_confirmation()
+        (record,) = json.loads(self.records.read_text())
+        record["user"]["login"] = "foreign[bot]"
+        self.records.write_text(json.dumps([record]))
+        self.replay_from_fresh_runner(succeeds=False)
+
+    def test_fresh_job_refuses_foreign_head_repository(self):
+        """An App-opened PR with the matching branch and SHA in a fork cannot certify publication."""
+        self.land_without_confirmation()
+        self.env["FOREIGN_PR_HEAD"] = "true"
+        self.replay_from_fresh_runner(succeeds=False)
+
+    def test_fresh_job_refuses_a_changed_pr_destination(self):
+        """A rerun discovers a PR by its run-owned head and validates its original target."""
+        landed = self.land_without_confirmation()
+        self.git(
+            self.remote,
+            "update-ref",
+            f"refs/heads/{RELEASE_BRANCH}",
+            self.env["RELEASE_SHA"],
+            landed,
+        )
+        (record,) = json.loads(self.records.read_text())
+        record["base"]["ref"] = "another-target"
+        self.records.write_text(json.dumps([record]))
+        self.replay_from_fresh_runner(succeeds=False)
+
+    def test_fresh_job_refuses_another_native_merge_commit(self):
+        """A native merged flag for the expected PR cannot vouch for a different merge SHA."""
+        self.land_without_confirmation()
+        (record,) = json.loads(self.records.read_text())
+        record["merge_commit_sha"] = self.env["RELEASE_SHA"]
+        self.records.write_text(json.dumps([record]))
+        self.replay_from_fresh_runner(succeeds=False)
+
+    def test_fresh_job_refuses_extra_files_in_an_app_opened_bump(self):
+        """The prior PR's exact change must match the generated bump even after target advancement."""
+        landed = self.land_without_confirmation()
+        (self.writer / PACKAGE_INFO).write_text(NEXT_VERSION)
+        self.git(self.writer, "add", PACKAGE_INFO)
+        other = self.publish_writer_commit(
+            "unexpected", "unrelated edit\n", "refs/test/extra"
+        )
+        self.git(
+            self.remote, "update-ref", f"refs/heads/{RELEASE_BRANCH}", other, landed
+        )
+        (record,) = json.loads(self.records.read_text())
+        record["head"]["sha"] = record["merge_commit_sha"] = other
+        self.records.write_text(json.dumps([record]))
+        self.replay_from_fresh_runner(succeeds=False)
 
     def test_missing_token_issuer_stops_before_scratch_creation(self):
         """An absent App identity must stop the run before its first remote write."""

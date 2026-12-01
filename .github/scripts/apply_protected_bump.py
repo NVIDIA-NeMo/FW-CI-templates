@@ -4,10 +4,13 @@
 
 import json
 import os
+import re
 import subprocess
 import uuid
 from pathlib import Path
 from typing import NamedTuple
+
+PUSH_ATTEMPTS = 3
 
 
 class BumpPR(NamedTuple):
@@ -63,9 +66,11 @@ def fetch_tip(target: str) -> str:
     return git("rev-parse", "FETCH_HEAD")
 
 
-def linear_candidate(tip: str, bump: str, paths: list[str]) -> str:
-    """Keep the selected bump bytes and all other files from the fresh target."""
+def candidate_tree(tip: str, bump: str, paths: list[str]) -> str:
+    """Keep the selected bump bytes and all other files from the verified target."""
     source = git("rev-parse", f"{bump}^")
+    if tip == source:
+        return git("rev-parse", f"{bump}^{{tree}}")
     if not ancestor(source, tip):
         raise ValueError("The release commit is no longer on the target branch.")
     selected = [f":(top,literal){path}" for path in paths]
@@ -73,8 +78,6 @@ def linear_candidate(tip: str, bump: str, paths: list[str]) -> str:
         raise ValueError(
             "The target changed a version path since the selected release."
         )
-    if tip == source:
-        return bump
     tree = git("merge-tree", "--write-tree", tip, bump)
     excluded = [f":(top,exclude,literal){path}" for path in paths]
     if not equal_paths(bump, tree, selected) or not equal_paths(
@@ -83,6 +86,14 @@ def linear_candidate(tip: str, bump: str, paths: list[str]) -> str:
         raise ValueError(
             "The merge does not contain exactly the generated version edit."
         )
+    return tree
+
+
+def linear_candidate(tip: str, bump: str, paths: list[str]) -> str:
+    """Build one commit for a fresh target, retaining the original bump when possible."""
+    if tip == git("rev-parse", f"{bump}^"):
+        return bump
+    tree = candidate_tree(tip, bump, paths)
     message = subprocess.check_output(["git", "show", "-s", "--format=%B", bump])
     commit = subprocess.check_output(
         ["git", "commit-tree", tree, "-p", tip], input=message
@@ -116,9 +127,78 @@ def read_pr(pr: BumpPR, repository: str, target: str) -> dict:
     return info
 
 
-def open_pr(tip: str, commit: str, repository: str, target: str) -> BumpPR:
+def topic_name(namespace: uuid.UUID, run_attempt: int, slot: int) -> str:
+    """Address a single immutable PR from one attempt of this release run."""
+    topic_id = uuid.uuid5(namespace, f"{run_attempt}/{slot}")
+    return f"deploy-release/{topic_id}"
+
+
+def find_topic_pr(
+    repository: str, target: str, branch: str
+) -> tuple[BumpPR, dict] | None:
+    """Find the native PR for an exact topic, including deleted branches and closed PRs."""
+    owner = repository.split("/")[0]
+    matches = json.loads(
+        subprocess.check_output(
+            [
+                "gh",
+                "api",
+                "--method",
+                "GET",
+                f"repos/{repository}/pulls",
+                "-f",
+                "state=all",
+                "-f",
+                f"head={owner}:{branch}",
+                "-F",
+                "per_page=2",
+            ]
+        )
+    )
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise ValueError("Multiple PRs claim the same release run topic.")
+    head = matches[0]["head"]["sha"]
+    if not re.fullmatch(r"[0-9a-f]{40}", head):
+        raise ValueError("Invalid head SHA on the recovered version bump PR.")
+    pr = BumpPR("", head, branch, matches[0]["number"])
+    return pr, read_pr(pr, repository, target)
+
+
+def recover_pr(
+    namespace: uuid.UUID,
+    run_attempt: int,
+    repository: str,
+    target: str,
+    bump: str,
+    paths: list[str],
+) -> tuple[BumpPR | None, bool]:
+    """Reconcile previous attempts of this run before opening another bump PR."""
+    for previous in range(1, run_attempt):
+        for slot in range(PUSH_ATTEMPTS):
+            found = find_topic_pr(
+                repository, target, topic_name(namespace, previous, slot)
+            )
+            if found is None:
+                break
+            pr, info = found
+            if info["state"] == "closed" and not info["merged"]:
+                continue
+            git("fetch", "--no-tags", "origin", pr.commit)
+            parents = git("show", "-s", "--format=%P", pr.commit).split()
+            if len(parents) != 1 or candidate_tree(parents[0], bump, paths) != git(
+                "rev-parse", f"{pr.commit}^{{tree}}"
+            ):
+                raise ValueError(
+                    "The recovered PR commit does not contain exactly the selected version bump."
+                )
+            return pr._replace(tip=parents[0]), info["merged"]
+    return None, False
+
+
+def open_pr(tip: str, commit: str, branch: str, repository: str, target: str) -> BumpPR:
     """Create a unique immutable topic and open its version bump PR."""
-    branch = f"deploy-release/{uuid.uuid4()}"
     ref = f"refs/heads/{branch}"
     git("push", f"--force-with-lease={ref}:", "origin", f"{commit}:{ref}")
     create = subprocess.run(
@@ -252,9 +332,29 @@ def main() -> None:
     if not paths:
         raise ValueError("The verified version bump is empty.")
     ref = f"refs/heads/{target}"
-    pr = None
+    namespace = uuid.uuid5(
+        uuid.NAMESPACE_URL,
+        json.dumps(
+            [
+                os.environ["GITHUB_REPOSITORY_ID"],
+                os.environ["GITHUB_RUN_ID"],
+                target,
+                git("rev-parse", f"{bump}^"),
+                git("rev-parse", f"{bump}^{{tree}}"),
+            ]
+        ),
+    )
+    run_attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+    slot = 0
+    pr, merged = recover_pr(namespace, run_attempt, repository, target, bump, paths)
+    if pr is not None and merged:
+        confirm_landed(pr, repository, target, bump, paths)
+        print(
+            f"Confirmed previously merged version bump {repository}#{pr.number} at {pr.commit}."
+        )
+        return
     try:
-        for attempt in range(1, 4):
+        for attempt in range(1, PUSH_ATTEMPTS + 1):
             tip = fetch_tip(target)
             if pr is not None and ancestor(pr.commit, tip):
                 confirm_landed(pr, repository, target, bump, paths)
@@ -268,7 +368,14 @@ def main() -> None:
                         )
                     close_superseded(pr, repository, target)
                     pr = None
-                pr = open_pr(tip, candidate, repository, target)
+                pr = open_pr(
+                    tip,
+                    candidate,
+                    topic_name(namespace, run_attempt, slot),
+                    repository,
+                    target,
+                )
+                slot += 1
             info = read_pr(pr, repository, target)
             if info["state"] != "open" or info["merged"]:
                 raise ValueError(
@@ -295,12 +402,12 @@ def main() -> None:
                 confirm_landed(pr, repository, target, bump, paths)
                 return
             print(f"Git push to {target} failed on attempt {attempt}", flush=True)
-            if attempt < 3:
+            if attempt < PUSH_ATTEMPTS:
                 subprocess.run(["sleep", "2"], check=True)
         if pr is not None and ancestor(pr.commit, fetch_tip(target)):
             confirm_landed(pr, repository, target, bump, paths)
             return
-        raise ValueError(f"Git push to {target} failed after 3 attempts.")
+        raise ValueError(f"Git push to {target} failed after {PUSH_ATTEMPTS} attempts.")
     finally:
         if pr is not None:
             cleanup_topic(pr, repository, target)

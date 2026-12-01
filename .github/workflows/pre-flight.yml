@@ -51,9 +51,13 @@ jobs:
   code-freeze-tests:
     name: Code freeze tests
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
       - name: Install test dependency
         run: python3 -m pip install PyYAML==6.0.3 Jinja2==3.1.6 pytest==9.1.1 requests==2.34.2
       - name: Run code freeze tests
@@ -66,29 +70,44 @@ jobs:
   sso-download-tests:
     name: SSO download tests
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
       - name: Run tests
         run: python3 -m unittest discover -s .github/actions/check-nvidia-sso -p "test_*.py"
 
   send-slack-alert-tests:
     name: Send Slack alert tests
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
       - name: Run tests
         run: python3 -m unittest discover -s .github/actions/send-slack-alert -p "test_*.py"
 
   notify-ci-failure-tests:
     name: CI failure notification tests
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
       - name: Run tests
         run: python3 -m unittest discover -s .github/actions/notify-ci-failure -p "test_*.py"
 
   pre-flight:
     uses: ./.github/workflows/_cicd_preflight.yml
+    permissions:
+      contents: read
+      pull-requests: read

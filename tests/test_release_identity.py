@@ -20,7 +20,11 @@ WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
 def expression(value, context):
     """Evaluate the release conditions' boolean and string operators."""
     source = value.strip().removeprefix("${{").removesuffix("}}").strip()
-    source = re.sub(r"(?:inputs|env)\.[\w-]+", lambda m: repr(context[m[0]]), source)
+    source = re.sub(
+        r"(?:inputs|env|github|secrets|steps)(?:\.[\w-]+)+",
+        lambda m: repr(context[m[0]]),
+        source,
+    )
     source = re.sub(
         r"!(?!=)", "not ", source.replace("&&", " and ").replace("||", " or ")
     ).strip()

@@ -1,0 +1,64 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+name: Reviewed code freeze
+description: Read version metadata and authorize release writes from reviewed history
+inputs:
+  operation: {description: Freeze operation, required: true}
+  python-package: {description: Trusted package name, default: ''}
+  has-src-dir: {description: Package uses a src layout, default: 'false'}
+  release-type: {description: Major or minor version bump, default: ''}
+  token: {description: Token scoped to this operation, default: ''}
+  cutoff: {description: Resolved commit SHA, default: ''}
+  release-branch: {description: Computed release branch, default: ''}
+  allow-refreeze: {description: Permit updating an existing release branch, default: 'false'}
+outputs:
+  sha:
+    description: Resolved cutoff SHA
+    value: ${{ steps.run.outputs.sha }}
+  version:
+    description: Release branch or next version
+    value: ${{ steps.run.outputs.version }}
+  package-path:
+    description: Fixed package metadata path
+    value: ${{ steps.run.outputs.package-path }}
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      env:
+        OPERATION: ${{ inputs.operation }}
+        PACKAGE: ${{ inputs.python-package }}
+        HAS_SRC_DIR: ${{ inputs.has-src-dir }}
+        RELEASE_TYPE: ${{ inputs.release-type }}
+        GH_TOKEN: ${{ inputs.token }}
+        CUTOFF: ${{ inputs.cutoff }}
+        BRANCH: ${{ inputs.release-branch }}
+        ALLOW_REFREEZE: ${{ inputs.allow-refreeze }}
+      run: |
+        set -euo pipefail
+        case "$OPERATION" in
+          actors) exec python3 -I "$GITHUB_ACTION_PATH/authorize.py" actors ;;
+          authorize) exec python3 -I "$GITHUB_ACTION_PATH/authorize.py" "$CUTOFF" "$BRANCH" ;;
+        esac
+
+        [[ "$PACKAGE" =~ ^[a-zA-Z_][a-zA-Z_0-9]*(\.[a-zA-Z_][a-zA-Z_0-9]*)*$ ]]
+        package_path="${PACKAGE//.//}/package_info.py"
+        if [[ "$HAS_SRC_DIR" == true ]]; then package_path="src/$package_path"; fi
+        case "$OPERATION" in
+          release)
+            sha=$(git -C "$GITHUB_WORKSPACE/cutoff" rev-parse HEAD)
+            version=$(python3 -I "$GITHUB_ACTION_PATH/freeze_version.py" release "$GITHUB_WORKSPACE/cutoff" "$sha" --package-path "$package_path")
+            echo "sha=$sha" | tee -a "$GITHUB_OUTPUT"
+            ;;
+          publish)
+            exec bash "$GITHUB_ACTION_PATH/publish.sh" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$CUTOFF" "$BRANCH" "$package_path" "$ALLOW_REFREEZE"
+            ;;
+          bump)
+            sha=$(git -C "$GITHUB_WORKSPACE/main" rev-parse HEAD)
+            version=$(python3 -I "$GITHUB_ACTION_PATH/freeze_version.py" bump "$GITHUB_WORKSPACE/main" "$sha" "$RELEASE_TYPE" --package-path "$package_path" --write)
+            echo "package-path=$package_path" | tee -a "$GITHUB_OUTPUT"
+            ;;
+          *) echo "::error::Unknown freeze operation"; exit 1 ;;
+        esac
+        echo "version=$version" | tee -a "$GITHUB_OUTPUT"

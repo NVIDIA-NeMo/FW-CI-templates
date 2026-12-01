@@ -14,6 +14,7 @@ from http.client import HTTPSConnection
 from pathlib import Path
 from urllib.parse import quote
 
+NVIDIA_NEMO_ID = 213689629
 REPOSITORIES = {"NVIDIA-NeMo/Automodel": 987976055, "NVIDIA-NeMo/Gym": 1044554840}
 EVENT_ACTIONS = {
     "issues": {"opened", "edited", "reopened", "closed"},
@@ -97,12 +98,14 @@ def label_present(labels):
     return any(entry["name"].casefold() == LABEL for entry in labels)
 
 
-def snapshot(event_name, event, repository, repository_id, repo_request):
+def snapshot(event_name, event, repository, repository_id, owner_id, repo_request):
     """Bind the triggering event to the item currently at its numeric repository path."""
     if event.get("action") not in EVENT_ACTIONS.get(event_name, ()):
         return None
     if (
-        REPOSITORIES.get(repository) != positive_id(repository_id)
+        positive_id(owner_id) != NVIDIA_NEMO_ID
+        or positive_id(event["repository"]["owner"]["id"]) != owner_id
+        or REPOSITORIES.get(repository) != positive_id(repository_id)
         or event["repository"]["full_name"] != repository
         or positive_id(event["repository"]["id"]) != repository_id
     ):
@@ -229,9 +232,13 @@ def internal_author(item, repo_request, load_roster):
     return roster_membership(load_roster(), login)
 
 
-def classify(event_name, event, repository, repository_id, repo_request, load_roster):
+def classify(
+    event_name, event, repository, repository_id, owner_id, repo_request, load_roster
+):
     """Return a decision only when the current item's label needs to change."""
-    result = snapshot(event_name, event, repository, repository_id, repo_request)
+    result = snapshot(
+        event_name, event, repository, repository_id, owner_id, repo_request
+    )
     if result is None:
         return None
     item, has_label = result
@@ -239,9 +246,13 @@ def classify(event_name, event, repository, repository_id, repo_request, load_ro
     return {**item, "present": desired} if has_label != desired else None
 
 
-def publish(event_name, event, repository, repository_id, repo_request, decision):
+def publish(
+    event_name, event, repository, repository_id, owner_id, repo_request, decision
+):
     """Apply a fixed label only after the event and the classified item still agree."""
-    result = snapshot(event_name, event, repository, repository_id, repo_request)
+    result = snapshot(
+        event_name, event, repository, repository_id, owner_id, repo_request
+    )
     if result is None:
         return
     item, has_label = result
@@ -275,6 +286,7 @@ def main():
         event,
         os.environ["GITHUB_REPOSITORY"],
         int(os.environ["GITHUB_REPOSITORY_ID"]),
+        int(os.environ["GITHUB_REPOSITORY_OWNER_ID"]),
         partial(github_request, os.environ["REPO_TOKEN"]),
     )
     phase = os.environ["PHASE"]

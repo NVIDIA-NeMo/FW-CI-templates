@@ -176,6 +176,25 @@ jobs:
           echo "::error::An automatic protected bump requires release-environment and restrict-to-admins."
           exit 1
 
+      - name: Verify administrators for this protected bump attempt
+        if: inputs.merge-protected-bump && env.IS_INERT == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          require_admin() {
+            local actor="${1:?Missing release actor}" permission
+            permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$actor/permission" --jq '.permission')
+            if [[ "$permission" != admin ]]; then
+              echo "::error::User $actor must have repository admin permission to run this protected bump."
+              exit 1
+            fi
+          }
+          require_admin "$GITHUB_ACTOR"
+          if [[ "${GITHUB_TRIGGERING_ACTOR,,}" != "${GITHUB_ACTOR,,}" ]]; then
+            require_admin "$GITHUB_TRIGGERING_ACTOR"
+          fi
+
       - name: Create caller-supplied App token
         if: inputs.release-environment == ''
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2

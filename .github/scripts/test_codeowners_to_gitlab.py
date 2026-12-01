@@ -81,7 +81,7 @@ class PatternTests(unittest.TestCase):
         self.assertEqual(gitlab_patterns("docs/**/leaf/"), ["/docs/**/leaf/"], "interior globstars are untouched")
 
     def test_non_codeowners_syntax_is_rejected(self):
-        for pattern in ("!secret", "/src/[ab].py"):
+        for pattern in ("!secret", "/src/[ab].py", "/", "//"):
             with self.subTest(pattern), self.assertRaises(ValueError):
                 gitlab_patterns(pattern)
 
@@ -102,6 +102,17 @@ class TranslateTests(unittest.TestCase):
         self.assertIn("/secret/ @grp/sub.group-1", translate("/secret/ @org/sec", {"@org/sec": "@grp/sub.group-1"}))
         with self.assertRaises(ValueError):
             translate("/secret/ @org/sec", {"@org/sec\n": "@grp/sec"})
+
+    def test_case_aliases_in_the_map_must_agree(self):
+        for team_map in (
+            {"@Org/Team": "@grp/one", "@org/team": "@grp/two"},
+            {"@org/team": "@grp/two", "@Org/Team": "@grp/one"},
+        ):
+            with self.subTest(team_map=team_map), self.assertRaisesRegex(ValueError, "differ only by case"):
+                translate("/secret/ @ORG/TEAM", team_map)
+        self.assertIn(
+            "/secret/ @grp/one", translate("/secret/ @ORG/TEAM", {"@Org/Team": "@grp/one", "@org/team": "@GRP/one"})
+        )
 
     def test_unmapped_owner_is_refused(self):
         with self.assertRaisesRegex(ValueError, "owners without a GitLab mapping: @org/unknown"):

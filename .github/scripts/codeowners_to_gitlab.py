@@ -71,6 +71,8 @@ def gitlab_patterns(pattern: str) -> list[str]:
     """
     if pattern.startswith("!") or "[" in pattern or "]" in pattern:
         raise ValueError(f"pattern {pattern!r}: negation and character classes are not CODEOWNERS syntax")
+    if not pattern.strip("/"):
+        raise ValueError(f"pattern {pattern!r} matches nothing on GitHub but everything on GitLab")
     if "/" in pattern.rstrip("/") and not pattern.startswith(("/", "**/")):
         pattern = "/" + pattern
     if pattern == "**/":
@@ -276,6 +278,12 @@ def validate_team_map(team_map: dict[str, str]) -> None:
     bad = [f"{k!r} -> {v!r}" for k, v in team_map.items() if not (MENTION.fullmatch(k) and MENTION.fullmatch(v))]
     if bad:
         raise ValueError(f"team map entries must be single @user or @group/path mentions: {', '.join(bad)}")
+    targets: dict[str, set[str]] = defaultdict(set)
+    for k, v in team_map.items():
+        targets[k.casefold()].add(v.casefold())  # mentions are case-insensitive on both sides
+    conflicts = sorted(k for k, v in targets.items() if len(v) > 1)
+    if conflicts:
+        raise ValueError(f"team map keys that differ only by case map to different groups: {' '.join(conflicts)}")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

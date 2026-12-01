@@ -142,6 +142,52 @@ class ReviewedFreezeVersionTest(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
                 self.assertEqual(self.metadata.read_bytes(), contents)
 
+    def test_reject_other_bindings_of_a_version_field(self) -> None:
+        """Reject Python bindings that can replace a declared field without a Name store."""
+        for binding in (
+            "from sys import maxsize as MAJOR",
+            "from os import name as DEV",
+            "import sys as MINOR",
+            "import PATCH.tools",
+            "from metadata import *",
+            "def MAJOR(): pass",
+            "async def PRE_RELEASE(): pass",
+            "class MINOR: pass",
+            "try: pass\nexcept Exception as PATCH: pass",
+            "match 1:\n    case MAJOR: pass",
+            "match []:\n    case [*DEV]: pass",
+            "match {}:\n    case {**PRE_RELEASE}: pass",
+        ):
+            source = SOURCE + binding.encode() + b"\n"
+            self.metadata.write_bytes(source)
+            sha = self.commit()
+            for command, args in (("release", ()), ("bump", ("minor", "--write"))):
+                with self.subTest(binding=binding, command=command):
+                    result = self.cli(command, sha, *args)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(self.metadata.read_bytes(), source)
+
+    def test_preserve_unrelated_imports_and_derived_versions(self) -> None:
+        """Keep ordinary imports, version expressions, comments and CRLF intact."""
+        other = (
+            b"from os import name as platform_name\r\n"
+            b"import os.path\r\nVERSION = (MAJOR, MINOR, PATCH, PRE_RELEASE)\r\n"
+            b"__version__ = '.'.join(map(str, VERSION[:3]))\r\n"
+        )
+        source = SOURCE.replace(b"MAJOR = 3", b"MAJOR = 3  # major release") + other
+        self.metadata.write_bytes(source)
+        sha = self.commit()
+        selected = self.cli("release", sha)
+        self.assertEqual((selected.returncode, selected.stdout), (0, "r3.12.4\n"))
+        bumped = self.cli("bump", sha, "minor", "--write")
+        self.assertEqual((bumped.returncode, bumped.stdout), (0, "3.13.0\n"))
+        self.assertEqual(
+            self.metadata.read_bytes(),
+            b"MAJOR = 3  # major release\r\nMINOR = 13\r\nPATCH = 0\r\n"
+            b"PRE_RELEASE = ''\r\nDEV = ''\r\n" + other,
+        )
+
     def test_dirty_checkout_and_wrong_commit_refuse_writes(self) -> None:
         """Write only against the same clean Git checkout used to read the blob."""
         sha = self.git("rev-parse", "HEAD")

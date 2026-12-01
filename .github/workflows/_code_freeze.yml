@@ -41,7 +41,7 @@ on:
         type: string
         required: false
         default: ""
-        description: Require the caller to run on this branch and the cutoff to be reachable from the triggering commit
+        description: Require dispatch and cutoff ancestry on this branch. Omit for a reviewed Release App freeze from main to select reviewed maintenance history.
       dry-run:
         type: boolean
         description: Dry-run code-freeze
@@ -65,7 +65,7 @@ on:
         required: false
         type: string
         default: ""
-        description: Protected environment providing RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY for a manual freeze on freeze-source-branch
+        description: Protected environment providing RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY for manual freezes
       packaging:
         required: false
         description: "Packaging tool (supported: setuptools, hatch)"

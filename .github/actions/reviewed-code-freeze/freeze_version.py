@@ -54,17 +54,36 @@ def package_blob(repository: Path, commit: str, package_path: str) -> bytes:
     return git(repository, "cat-file", "blob", tree)
 
 
+def bound_name(node: ast.AST) -> str | None:
+    """Return a syntactically bound name or reject an indeterminate wildcard import."""
+    if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+        return node.id
+    if isinstance(node, ast.alias):
+        if node.name == "*":
+            raise ValueError("Wildcard imports can replace version declarations")
+        return node.asname or node.name.partition(".")[0]
+    if isinstance(
+        node,
+        (
+            ast.FunctionDef,
+            ast.AsyncFunctionDef,
+            ast.ClassDef,
+            ast.ExceptHandler,
+            ast.MatchAs,
+            ast.MatchStar,
+        ),
+    ):
+        return node.name
+    if isinstance(node, ast.MatchMapping):
+        return node.rest
+    return None
+
+
 def declarations(source: bytes) -> dict[str, tuple[int, ast.Constant]]:
     """Find single-line literal version declarations and reject ambiguous assignments."""
     module = ast.parse(source.decode("utf-8"))
     fields = set(NUMERIC_FIELDS + SUFFIX_FIELDS)
-    stores = [
-        node
-        for node in ast.walk(module)
-        if isinstance(node, ast.Name)
-        and node.id in fields
-        and isinstance(node.ctx, (ast.Store, ast.Del))
-    ]
+    bindings = sum(bound_name(node) in fields for node in ast.walk(module))
     result = {}
     for node in module.body:
         if not isinstance(node, ast.Assign) or len(node.targets) != 1:
@@ -88,7 +107,7 @@ def declarations(source: bytes) -> dict[str, tuple[int, ast.Constant]]:
         elif not isinstance(value.value, str):
             raise ValueError(f"Expected a string for {target.id}")
         result[target.id] = (node.lineno - 1, value)
-    if len(stores) != len(result) or not set(NUMERIC_FIELDS).issubset(result):
+    if bindings != len(result) or not set(NUMERIC_FIELDS).issubset(result):
         raise ValueError("Expected one declaration each for MAJOR, MINOR and PATCH")
     return result
 

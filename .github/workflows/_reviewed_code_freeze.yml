@@ -40,8 +40,22 @@ jobs:
         run: |
           echo "::error::A reviewed freeze requires unsuffixed setuptools versions, a major or minor release and App authentication for live writes. Disable use-pat."
           exit 1
+      - name: Select reviewed history from a main dispatch
+        id: dispatch
+        if: inputs.use-release-app && inputs.freeze-source-branch == ''
+        env:
+          CUTOFF: ${{ inputs.freeze-commit }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Dispatch the reviewed freeze from main."
+            exit 1
+          fi
+          if [[ -z "$CUTOFF" || "$CUTOFF" == main || "$CUTOFF" == refs/heads/main ]]; then
+            echo "sha=$GITHUB_SHA" | tee -a "$GITHUB_OUTPUT"
+          fi
       - name: Resolve freeze cutoff
         id: resolve
+        if: inputs.freeze-source-branch != ''
         uses: $/.github/actions/resolve-freeze-commit
         with:
           protected-dispatch: ${{ inputs.use-release-app }}
@@ -50,7 +64,7 @@ jobs:
       - name: Read cutoff
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
-          ref: ${{ inputs.freeze-source-branch == '' && inputs.freeze-commit || steps.resolve.outputs.sha }}
+          ref: ${{ inputs.freeze-source-branch == '' && (steps.dispatch.outputs.sha || inputs.freeze-commit) || steps.resolve.outputs.sha }}
           path: cutoff
           fetch-depth: 0
           persist-credentials: false

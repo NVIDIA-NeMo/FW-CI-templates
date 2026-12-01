@@ -27,5 +27,18 @@ or submit a review yourself. Apply the rubric below to the supplied context.
 - Anchor a line-specific finding only to a verified changed line in the captured
   head. Put general observations in the review body.
 - Return a final status for every completed review, including a clean result or
-  an incomplete review. Do not approve a pull request from this comments-only
-  rubric.
+  an incomplete review.
+
+## Findings and verdict
+
+- Grade each finding by likelihood, impact, and evidenced exposure, citing a
+  credible failure path:
+  - `**NOTE**` (low risk): minor or defense-in-depth. Advisory; does not block
+    approval.
+  - `**RISK**` (medium risk): a consequential correctness, reliability,
+    operability, or security failure on a supported path. Blocks approval.
+  - `**BLOCKER**` (high risk): severe harm, such as an outage, secret
+    disclosure, or unauthorized privileged effects. Blocks approval.
+- Use verdict `request_changes` only for unresolved medium or high findings.
+  Use `approve` when none remain, including low-only reviews.
+- Never approve an incomplete review.

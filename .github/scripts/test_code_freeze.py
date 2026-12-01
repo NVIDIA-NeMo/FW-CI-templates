@@ -18,6 +18,11 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = yaml.load(
     (ROOT / ".github/workflows/_code_freeze.yml").read_text(), Loader=yaml.BaseLoader
 )
+RESOLVER = yaml.load(
+    (ROOT / ".github/actions/resolve-freeze-commit/action.yml").read_text(),
+    Loader=yaml.BaseLoader,
+)
+RESOLVE_STEP = next(item for item in RESOLVER["runs"]["steps"] if item.get("id") == "resolve")
 
 
 def step(job, name):
@@ -70,7 +75,7 @@ gh() {
     esac
 }
 """
-        result = self.shell(api + step("resolve-freeze-commit", "Resolve freeze cutoff")["run"], env)
+        result = self.shell(api + RESOLVE_STEP["run"], env)
         return result.returncode, output.read_text()
 
     def test_cutoff_resolution_pins_the_run_or_an_ancestor(self):
@@ -111,11 +116,20 @@ gh() {
         policy = WORKFLOW["on"]["workflow_call"]["inputs"]["freeze-source-branch"]
         self.assertEqual(policy["default"], "")
         resolver = WORKFLOW["jobs"]["resolve-freeze-commit"]
-        self.assertNotIn("if", resolver)
+        self.assertEqual(resolver["if"], "${{ !inputs.reviewed-freeze }}")
         self.assertEqual(resolver["permissions"], {"contents": "read"})
-        resolution = step("resolve-freeze-commit", "Resolve freeze cutoff")
-        self.assertEqual(resolution["if"], "inputs.freeze-source-branch != ''")
-        self.assertEqual(resolution["env"]["GH_TOKEN"], "${{ github.token }}")
+        resolver_action = step("resolve-freeze-commit", "Resolve freeze cutoff")
+        self.assertEqual(resolver_action["uses"], "$/.github/actions/resolve-freeze-commit")
+        self.assertEqual(
+            resolver_action["with"],
+            {
+                "protected-dispatch": "${{ inputs.release-environment != '' }}",
+                "freeze-source-branch": "${{ inputs.freeze-source-branch }}",
+                "freeze-commit": "${{ inputs.freeze-commit }}",
+            },
+        )
+        self.assertEqual(RESOLVE_STEP["if"], "inputs.freeze-source-branch != ''")
+        self.assertEqual(RESOLVE_STEP["env"]["GH_TOKEN"], "${{ github.token }}")
         self.assertEqual(resolver["outputs"]["sha"], "${{ steps.resolve.outputs.sha }}")
         writer = WORKFLOW["jobs"]["create-release-branch"]
         self.assertEqual(writer["needs"], "resolve-freeze-commit")

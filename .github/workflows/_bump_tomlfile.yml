@@ -113,7 +113,7 @@ jobs:
 
       - name: Import GPG key
         id: gpg-action
-        uses: crazy-max/ghaction-import-gpg@e89d40939c28e39f97cf32126055eeae86ba74ec
+        uses: crazy-max/ghaction-import-gpg@e89d40939c28e39f97cf32126055eeae86ba74ec # v6.3.0
         if: ${{ inputs.use-gpgkey }}
         with:
           gpg_private_key: ${{ secrets.GPG_KEY }}

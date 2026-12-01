@@ -143,6 +143,7 @@ jobs:
           path: ${{ github.run_id }}
           ref: ${{ inputs.build-ref }}
           submodules: "recursive"
+          persist-credentials: false
 
       - name: Clean runner cache
         env:

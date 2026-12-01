@@ -139,6 +139,8 @@ defaults:
 jobs:
   build-test-wheel:
     uses: ./.github/workflows/_build_test_wheel.yml
+    permissions:
+      contents: read
     with:
       python-package: ${{ inputs.python-package }}
       python-version: ${{ inputs.python-version }}

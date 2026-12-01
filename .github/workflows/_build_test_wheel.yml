@@ -138,6 +138,7 @@ jobs:
           path: ${{ github.run_id }}
           ref: ${{ inputs.ref }}
           submodules: ${{ inputs.submodules }}
+          persist-credentials: false
 
       - name: Get Python version
         id: python-version
@@ -284,6 +285,7 @@ jobs:
         with:
           path: ${{ github.run_id }}
           ref: ${{ inputs.ref }}
+          persist-credentials: false
 
       - name: Download wheel
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
@@ -360,6 +362,7 @@ jobs:
         with:
           path: ${{ github.run_id }}
           ref: ${{ inputs.ref }}
+          persist-credentials: false
 
       - name: Download wheel
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7

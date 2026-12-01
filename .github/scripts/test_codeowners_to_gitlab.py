@@ -74,6 +74,12 @@ class PatternTests(unittest.TestCase):
     def test_trailing_globstar_becomes_directory_form(self):
         self.assertEqual(gitlab_patterns("/docs/**"), ["/docs/"])
 
+    def test_terminal_directory_globstar_requires_a_directory(self):
+        self.assertEqual(gitlab_patterns("**/"), ["*/"])
+        self.assertEqual(gitlab_patterns("docs/**/"), ["/docs/*/"])
+        self.assertEqual(gitlab_patterns("/docs/**/"), ["/docs/*/"])
+        self.assertEqual(gitlab_patterns("docs/**/leaf/"), ["/docs/**/leaf/"], "interior globstars are untouched")
+
     def test_non_codeowners_syntax_is_rejected(self):
         for pattern in ("!secret", "/src/[ab].py"):
             with self.subTest(pattern), self.assertRaises(ValueError):
@@ -90,10 +96,12 @@ class TranslateTests(unittest.TestCase):
         self.assertNotIn("#", out.replace(HEADER, ""))
 
     def test_malformed_map_values_are_refused_before_anything_is_rendered(self):
-        for value in ("", "# comment", "@grp/sec\n* @grp/maint", "grp/sec", "@grp sec", "@grp/"):
+        for value in ("", "# comment", "@grp/sec\n* @grp/maint", "grp/sec", "@grp sec", "@grp/", "@grp/maint\n"):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "single @user or @group/path mentions"):
                 translate("/secret/ @org/sec", {"@org/sec": value})
         self.assertIn("/secret/ @grp/sub.group-1", translate("/secret/ @org/sec", {"@org/sec": "@grp/sub.group-1"}))
+        with self.assertRaises(ValueError):
+            translate("/secret/ @org/sec", {"@org/sec\n": "@grp/sec"})
 
     def test_unmapped_owner_is_refused(self):
         with self.assertRaisesRegex(ValueError, "owners without a GitLab mapping: @org/unknown"):
@@ -196,26 +204,29 @@ class FetcherTests(unittest.TestCase):
             "ann": {"data": {"user": {"organizationVerifiedDomainEmails": ["Ann@NVIDIA.com", "ann@example.com"]}}},
             "bob": {"data": {"user": None}},
             "cat": {"data": {"user": {"organizationVerifiedDomainEmails": []}}},
+            "dan": {"data": {"user": {"organizationVerifiedDomainEmails": ["alias@nvidia.com", "dan@nvidia.com"]}}},
+            "eve": {"data": {"user": {"organizationVerifiedDomainEmails": ["Eve@nvidia.com", "eve@NVIDIA.com"]}}},
         }
 
         def fake_run(command, *, input=None):
             if command[2] == "graphql":
                 return [emails[json.loads(input)["variables"]["l"]]]
-            return [{"login": "ann"}, {"login": "bob"}, {"login": "cat"}]
+            return [{"login": "ann"}, {"login": "bob"}, {"login": "cat"}, {"login": "dan"}, {"login": "eve"}]
 
         with patch("codeowners_to_gitlab._run", side_effect=fake_run) as run:
             usernames, problems = github_team_usernames("@org/sec")
             github_team_usernames("@org/other")
-        self.assertEqual(usernames, {"ann"})
+        self.assertEqual(usernames, {"ann", "eve"}, "case-only duplicates are one identity")
         self.assertEqual(
             problems,
             [
                 "cannot map GitHub login bob (no verified @nvidia.com email)",
                 "cannot map GitHub login cat (no verified @nvidia.com email)",
+                "cannot map GitHub login dan (several verified @nvidia.com emails: alias dan)",
             ],
         )
         graphql_calls = [c for c in run.call_args_list if c.args[0][2] == "graphql"]
-        self.assertEqual(len(graphql_calls), 3, "each login is resolved once across teams")
+        self.assertEqual(len(graphql_calls), 5, "each login is resolved once across teams")
 
     def test_gitlab_group_usernames_keeps_active_developers_and_reports_the_rest(self):
         members = [

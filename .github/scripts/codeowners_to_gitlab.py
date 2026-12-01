@@ -65,12 +65,18 @@ def gitlab_patterns(pattern: str) -> list[str]:
       does not, so a ``pattern/`` companion line is always added. For a real file
       the companion matches nothing and is harmless;
     - a trailing ``/**`` recurses on GitHub but matches one level on GitLab, so
-      it is rewritten to the directory form.
+      it is rewritten to the directory form;
+    - a terminal ``**/`` names "one or more directories below" on GitHub, while
+      GitLab's expansion could consume zero, so it becomes ``*/``.
     """
     if pattern.startswith("!") or "[" in pattern or "]" in pattern:
         raise ValueError(f"pattern {pattern!r}: negation and character classes are not CODEOWNERS syntax")
     if "/" in pattern.rstrip("/") and not pattern.startswith(("/", "**/")):
         pattern = "/" + pattern
+    if pattern == "**/":
+        pattern = "*/"  # any directory: GitLab's "**/" + "**/*" could consume zero directories
+    elif pattern.endswith("/**/"):
+        pattern = pattern[:-4] + "/*/"  # one or more directories below, never the direct children
     if pattern == "*" or pattern.endswith(("/", "/*")):
         return [pattern]
     if pattern.endswith("/**"):
@@ -202,14 +208,21 @@ def _run(command: list[str], *, input: str | None = None) -> list:
 
 
 @functools.cache
-def verified_username(login: str, organization: str) -> str:
-    """GitLab username for one GitHub login via the organization's verified NVIDIA email ('' if none)."""
+def verified_username(login: str, organization: str) -> tuple[str, str]:
+    """(GitLab username, problem) for one GitHub login via the organization's verified NVIDIA emails.
+
+    Exactly one distinct NVIDIA local part maps; none or several is a reported problem.
+    """
     query = "query($l:String!,$o:String!){user(login:$l){organizationVerifiedDomainEmails(login:$o)}}"
     payload = json.dumps({"query": query, "variables": {"l": login, "o": organization}})
     (data,) = _run(["gh", "api", "graphql", "--input", "-"], input=payload)
     emails = ((data.get("data") or {}).get("user") or {}).get("organizationVerifiedDomainEmails") or []
-    nvidia = [email.lower() for email in emails if email.lower().endswith(EMAIL_DOMAIN)]
-    return nvidia[0].split("@", 1)[0] if nvidia else ""
+    local_parts = sorted({e.lower().split("@", 1)[0] for e in emails if e.lower().endswith(EMAIL_DOMAIN)})
+    if len(local_parts) == 1:
+        return local_parts[0], ""
+    if not local_parts:
+        return "", f"cannot map GitHub login {login} (no verified {EMAIL_DOMAIN} email)"
+    return "", f"cannot map GitHub login {login} (several verified {EMAIL_DOMAIN} emails: {' '.join(local_parts)})"
 
 
 def github_team_usernames(team: str) -> Members:
@@ -221,11 +234,11 @@ def github_team_usernames(team: str) -> Members:
         login = member.get("login")
         if not isinstance(login, str):
             raise RuntimeError(f"GitHub team member without a login in {team}: {member!r}")
-        username = verified_username(login, organization)
+        username, problem = verified_username(login, organization)
         if username:
             usernames.add(username)
         else:
-            problems.append(f"cannot map GitHub login {login} (no verified {EMAIL_DOMAIN} email)")
+            problems.append(problem)
     return usernames, problems
 
 
@@ -260,7 +273,7 @@ def load_team_map(path: Path) -> dict[str, str]:
 
 def validate_team_map(team_map: dict[str, str]) -> None:
     """Every key and value must be one well-formed @mention; a malformed value would corrupt the generated file."""
-    bad = [f"{k!r} -> {v!r}" for k, v in team_map.items() if not (MENTION.match(k) and MENTION.match(v))]
+    bad = [f"{k!r} -> {v!r}" for k, v in team_map.items() if not (MENTION.fullmatch(k) and MENTION.fullmatch(v))]
     if bad:
         raise ValueError(f"team map entries must be single @user or @group/path mentions: {', '.join(bad)}")
 

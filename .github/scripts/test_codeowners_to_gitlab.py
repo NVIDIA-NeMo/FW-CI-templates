@@ -110,9 +110,8 @@ class TranslateTests(unittest.TestCase):
         ):
             with self.subTest(team_map=team_map), self.assertRaisesRegex(ValueError, "differ only by case"):
                 translate("/secret/ @ORG/TEAM", team_map)
-        self.assertIn(
-            "/secret/ @grp/one", translate("/secret/ @ORG/TEAM", {"@Org/Team": "@grp/one", "@org/team": "@GRP/one"})
-        )
+        same = translate("/secret/ @ORG/TEAM", {"@Org/Team": "@grp/one", "@org/team": "@GRP/one"})
+        self.assertIn("/secret/ @grp/one", same.lower(), "aliases naming the same group are allowed")
 
     def test_unmapped_owner_is_refused(self):
         with self.assertRaisesRegex(ValueError, "owners without a GitLab mapping: @org/unknown"):

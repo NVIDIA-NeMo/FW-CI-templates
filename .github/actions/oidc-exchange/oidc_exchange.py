@@ -24,6 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
+from datetime import datetime
 
 AUDIENCE = "nvidia-nemo-oidc-exchange"
 TOKEN_PATH = "/github/token"
@@ -38,8 +39,11 @@ LEVELS = frozenset({"read", "write"})
 PERMISSION_NAME = re.compile(r"[a-z][a-z_]{0,63}")
 OIDC_SHAPE = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2}")
 TOKEN_SHAPE = re.compile(r"[A-Za-z0-9_.-]{1,4096}")
-FIELD_SHAPE = re.compile(r"[A-Za-z0-9_.:+/-]{1,128}")
-REFUSAL_FIELD_SHAPE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+CODE_SHAPE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+TIMESTAMP_SHAPE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z")
+REPOSITORY_SHAPE = re.compile(
+    r"[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}"
+)
 MAX_OIDC_BYTES = 16_384
 TRANSPORT_ERRORS = (OSError, http.client.HTTPException)
 MISSING_OIDC = (
@@ -145,21 +149,30 @@ def json_object(raw: bytes) -> dict:
     return document if isinstance(document, dict) else {}
 
 
-def is_identifier(value: object) -> bool:
-    """Report whether a value is a short single-line identifier that is safe to print."""
-    return isinstance(value, str) and FIELD_SHAPE.fullmatch(value) is not None
+def is_code(value: object) -> bool:
+    """Report whether a value is an error code or request ID without dots, colons or slashes."""
+    return isinstance(value, str) and CODE_SHAPE.fullmatch(value) is not None
 
 
-def safe(value: object) -> str:
-    """Return a short identifier as is, or a placeholder for anything that could inject output."""
-    return value if is_identifier(value) else "<invalid>"
+def code(value: object) -> str:
+    """Return an error code or request ID as is, or a placeholder; it could otherwise name a host."""
+    return value if is_code(value) else "<invalid>"
 
 
-def refusal_field(value: object) -> str:
-    """Return an exchange error code or request ID as is; a dot, colon or slash could name a host."""
-    if isinstance(value, str) and REFUSAL_FIELD_SHAPE.fullmatch(value):
-        return value
-    return "<invalid>"
+def is_timestamp(value: object) -> bool:
+    """Report whether a value is a valid ISO-8601 UTC timestamp such as 2026-01-31T12:00:00Z."""
+    if not isinstance(value, str) or not TIMESTAMP_SHAPE.fullmatch(value):
+        return False
+    try:
+        datetime.strptime(value[:19], "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return False
+    return True
+
+
+def is_repository(value: object) -> bool:
+    """Report whether a value is a GitHub ``owner/name`` repository slug."""
+    return isinstance(value, str) and REPOSITORY_SHAPE.fullmatch(value) is not None
 
 
 def mask(secret: str) -> None:
@@ -324,7 +337,7 @@ def refusal(status: int, raw: bytes) -> ActionError:
     """Describe a refusal by status, error, reason and request ID only."""
     body = json_object(raw)
     fields = " ".join(
-        f"{name}={refusal_field(body[name])}"
+        f"{name}={code(body[name])}"
         for name in ("error", "reason", "request_id")
         if name in body
     )
@@ -339,6 +352,19 @@ def accepted_permissions(requested: dict[str, str], granted: object) -> bool:
     return granted in (requested, {**requested, "metadata": "read"})
 
 
+def printable_permissions(permissions: object) -> str:
+    """Render granted permissions only when every name and level is a plain code."""
+    printable = (
+        isinstance(permissions, dict)
+        and len(permissions) <= 64
+        and all(
+            isinstance(name, str) and PERMISSION_NAME.fullmatch(name) and is_code(level)
+            for name, level in permissions.items()
+        )
+    )
+    return json.dumps(permissions, sort_keys=True) if printable else "<invalid>"
+
+
 def grant_problem(grant: dict, repository: str, requested: dict[str, str]) -> str:
     """Return why a minted token must not be used, or an empty string.
 
@@ -348,21 +374,21 @@ def grant_problem(grant: dict, repository: str, requested: dict[str, str]) -> st
         requested: The requested permissions.
 
     Returns:
-        A printable reason, or ``""`` when the token names this repository and permission set.
+        A printable reason that never echoes the returned repository, or ``""`` when the
+        token names this repository and permission set.
     """
     if grant.get("repository") != repository:
-        return f"The token names repository {safe(grant.get('repository'))}, not {repository}."
+        return f"Repository mismatch: the token is not for {repository}."
     permissions = grant.get("permissions")
     if not accepted_permissions(requested, permissions):
-        printable = isinstance(permissions, dict) and len(permissions) <= 64
-        printable = printable and all(
-            map(is_identifier, [*permissions, *permissions.values()])
+        return (
+            f"Permission mismatch: the token grants {printable_permissions(permissions)}, "
+            f"not the requested {json.dumps(requested, sort_keys=True)}."
         )
-        shown = json.dumps(permissions, sort_keys=True) if printable else "<invalid>"
-        return f"The token grants {shown}, not the requested {json.dumps(requested, sort_keys=True)}."
-    for name in ("expires_at", "request_id"):
-        if not is_identifier(grant.get(name)):
-            return f"The exchange response has no valid {name}."
+    if not is_timestamp(grant.get("expires_at")):
+        return "The exchange response has no valid expires_at."
+    if not is_code(grant.get("request_id")):
+        return "The exchange response has no valid request_id."
     return ""
 
 
@@ -429,6 +455,8 @@ def mint(
     url = token_url(environ.get("OIDC_EXCHANGE_URL", ""))
     requested = requested_permissions(environ.get("REQUESTED_PERMISSIONS", ""))
     repository = required(environ, "GITHUB_REPOSITORY")
+    if not is_repository(repository):
+        raise ActionError("GITHUB_REPOSITORY is not an owner/name repository slug.")
     output_path = required(environ, "GITHUB_OUTPUT")
     id_token = oidc_token(environ, sleep)
     body = json.dumps(
@@ -443,7 +471,7 @@ def mint(
     token = grant.get("token")
     if not isinstance(token, str) or not TOKEN_SHAPE.fullmatch(token):
         raise ActionError(
-            f"The OIDC exchange service returned no usable token (request_id={safe(grant.get('request_id'))})."
+            f"The OIDC exchange service returned no usable token (request_id={code(grant.get('request_id'))})."
         )
     mask(token)
     problem = grant_problem(grant, repository, requested)
@@ -451,7 +479,7 @@ def mint(
         revoked = revoke_token(token, api_url(environ))
         state = "was revoked" if revoked else "could not be revoked"
         raise ActionError(
-            f"{problem} The token {state} (request_id={safe(grant.get('request_id'))})."
+            f"{problem} The token {state} (request_id={code(grant.get('request_id'))})."
         )
     write_outputs(
         output_path,

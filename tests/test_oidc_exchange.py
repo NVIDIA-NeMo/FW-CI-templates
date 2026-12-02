@@ -27,7 +27,7 @@ ACTION = ROOT / ".github/actions/oidc-exchange"
 SCRIPT = ACTION / "oidc_exchange.py"
 REPOSITORY = "NVIDIA-NeMo/Gym"
 REQUEST_TOKEN = "runner-oidc-request-token"
-ID_TOKEN = "eyJhbGciOiJSUzI1NiJ9.eyJyZXBvIjoiTlZJRElBLU5lTW8vR3ltIn0.c2lnbmF0dXJl"
+ID_TOKEN = "eyJhbGciOiJSUzI1NiJ9.eyJyZXBvIjoiTlZJRElBLU5lTW8vR3ltIn0.c2lnbmF0dXJl"  # pragma: allowlist secret
 TOKEN = "ghs_" + "Exch4ngeT0k" * 3
 EXPIRES = "2026-12-02T13:00:00Z"
 REQUEST_ID = "4f1c2a9e0b7d4e8f9a1b2c3d4e5f6a7b"
@@ -456,16 +456,18 @@ def test_untrusted_certificate_is_refused(in_process, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "fields",
+    "returned",
     [
-        {"repository": "NVIDIA-NeMo/RL"},
-        {"repository": "nvidia-nemo/gym"},
-        {"repository": None},
+        "NVIDIA-NeMo/RL",
+        "nvidia-nemo/gym",
+        None,
+        "exchange.example.invalid",
+        "https://exchange.example.invalid/NVIDIA-NeMo/Gym",
     ],
 )
-def test_repository_mismatch_revokes_and_fails(stub, tmp_path, fields):
-    """Revoke a token minted for any other repository spelling."""
-    script(stub, [grant(**fields)])
+def test_repository_mismatch_revokes_and_fails(stub, tmp_path, returned):
+    """Revoke a token for any other repository and never echo the returned value."""
+    script(stub, [grant(repository=returned)])
     env = environment(stub, tmp_path)
     result = run(env)
     assert result.returncode == 1
@@ -473,7 +475,11 @@ def test_repository_mismatch_revokes_and_fails(stub, tmp_path, fields):
     assert revoke.method == "DELETE"
     assert revoke.headers["Authorization"] == f"Bearer {TOKEN}"
     assert revoke.headers["X-GitHub-Api-Version"] == "2022-11-28"
-    assert f"not {REPOSITORY}. The token was revoked" in result.stdout
+    assert result.stdout.splitlines()[-1] == (
+        f"::error::Repository mismatch: the token is not for {REPOSITORY}. "
+        f"The token was revoked (request_id={REQUEST_ID})."
+    )
+    assert "exchange.example" not in result.stdout
     assert outputs(env) == {}
     assert_nothing_leaks(result, env)
 
@@ -544,21 +550,78 @@ def test_failed_revoke_of_a_mismatched_token_still_fails(stub, tmp_path, revoke)
 
 
 @pytest.mark.parametrize(
-    "fields",
+    ("fields", "problem", "shown_request_id"),
     [
-        {"expires_at": "2026-12-02T13:00:00Z\n::warning::x"},
-        {"request_id": None},
+        (
+            {"expires_at": "2026-12-02T13:00:00Z\n::warning::x"},
+            "expires_at",
+            REQUEST_ID,
+        ),
+        (
+            {"expires_at": "https://exchange.example.invalid/x"},
+            "expires_at",
+            REQUEST_ID,
+        ),
+        ({"expires_at": "2026-13-02T13:00:00Z"}, "expires_at", REQUEST_ID),
+        ({"expires_at": "2026-12-02T13:00:00+00:00"}, "expires_at", REQUEST_ID),
+        ({"expires_at": 1764680400}, "expires_at", REQUEST_ID),
+        ({"request_id": None}, "request_id", "<invalid>"),
+        ({"request_id": "exchange.example.invalid"}, "request_id", "<invalid>"),
+        ({"request_id": "req:exchange.example.invalid/1"}, "request_id", "<invalid>"),
     ],
 )
-def test_unprintable_response_fields_revoke_the_token(stub, tmp_path, fields):
-    """Never write an exchange response field that could break the output file or the log."""
+def test_invalid_response_fields_revoke_the_token(
+    stub, tmp_path, fields, problem, shown_request_id
+):
+    """Revoke and fail on a malformed expiry or request ID, and never print the value."""
     script(stub, [grant(**fields)])
     env = environment(stub, tmp_path)
     result = run(env)
     assert result.returncode == 1
     assert len(calls(stub, REVOKE_PATH)) == 1
+    assert result.stdout.splitlines()[-1] == (
+        f"::error::The exchange response has no valid {problem}. The token was revoked "
+        f"(request_id={shown_request_id})."
+    )
     assert "::warning::x" not in result.stdout
+    assert "exchange.example" not in result.stdout
     assert outputs(env) == {}
+    assert_nothing_leaks(result, env)
+
+
+@pytest.mark.parametrize(
+    ("expires_at", "request_id"),
+    [
+        ("2026-12-02T13:00:00Z", REQUEST_ID),
+        ("2026-12-31T23:59:59.123456Z", "4f1c2a9e-0b7d-4e8f-9a1b-2c3d4e5f6a7b"),
+        ("2028-02-29T00:00:00Z", "req_01J9Z"),
+    ],
+)
+def test_valid_response_fields_are_published(stub, tmp_path, expires_at, request_id):
+    """Accept GitHub's UTC expiry and hex, UUID or code-shaped request IDs."""
+    script(stub, [grant(expires_at=expires_at, request_id=request_id)])
+    env = environment(stub, tmp_path)
+    result = run(env)
+    assert result.returncode == 0, result.stdout
+    assert outputs(env) == {
+        "token": TOKEN,
+        "expires-at": expires_at,
+        "request-id": request_id,
+    }
+    assert f"expiring {expires_at} (request_id={request_id})." in result.stdout
+    assert calls(stub, REVOKE_PATH) == []
+
+
+@pytest.mark.parametrize(
+    "repository", ["", "exchange.example.invalid", "NVIDIA-NeMo/Gym/extra", "-x/y"]
+)
+def test_runner_repository_must_be_a_slug(stub, tmp_path, repository):
+    """Refuse a malformed GITHUB_REPOSITORY before any request."""
+    env = environment(stub, tmp_path, GITHUB_REPOSITORY=repository)
+    result = run(env)
+    assert result.returncode == 1
+    assert stub.requests == []
+    assert "exchange.example" not in result.stdout
 
 
 @pytest.mark.parametrize("token", ["", None, "ghs_abc\n::add-mask::x", "ghs abc"])
@@ -595,7 +658,7 @@ def test_missing_id_token_permission_is_explained(stub, tmp_path, missing):
         "http://127.0.0.1:{port}/stage",
         "ftp://127.0.0.1:{port}/stage",
         "//127.0.0.1:{port}/stage",
-        "https://user:secret@127.0.0.1:{port}/stage",
+        "https://user:secret@127.0.0.1:{port}/stage",  # pragma: allowlist secret
         "https://127.0.0.1:{port}/stage?stage=prod",
         "https://127.0.0.1:{port}/stage#prod",
         "https://127.0.0.1:99999/stage",

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Verify protected reviewer credentials and the approved mirror lifecycle."""
 
+import subprocess
 from pathlib import Path
 from runpy import run_path
 
@@ -232,24 +233,12 @@ def test_membership_requires_trusted_caller(trigger):
         VERIFY(env, event, {}.__getitem__)
 
 
-@pytest.mark.parametrize(
-    ("filename", "job_id", "legacy_key", "legacy_id"),
-    [
-        ("_suggest_reviewers.yml", "request-team", "BOT_KEY", "app-id"),
-        (
-            "_validate_codeowners_membership.yml",
-            "expand-codeowners-teams",
-            "MEMBERSHIP_APP_PRIVATE_KEY",
-            "membership_app_id",
-        ),
-    ],
-)
-def test_signing_job_only_uses_the_environment_key_in_protected_mode(
-    filename, job_id, legacy_key, legacy_id
-):
+def test_signing_job_only_uses_the_environment_key_in_protected_mode():
     """Bind the protected key to one fresh runner and a single-repository token."""
+    job_id, legacy_key, legacy_id = "request-team", "BOT_KEY", "app-id"
     workflow = yaml.load(
-        (ROOT / ".github/workflows" / filename).read_text(), Loader=yaml.BaseLoader
+        (ROOT / ".github/workflows/_suggest_reviewers.yml").read_text(),
+        Loader=yaml.BaseLoader,
     )
     assert (
         workflow["on"]["workflow_call"]["inputs"]["protected-pr-app"]["default"]
@@ -293,15 +282,14 @@ def test_signing_job_only_uses_the_environment_key_in_protected_mode(
     grants = {
         key: value for key, value in options.items() if key.startswith("permission-")
     }
-    assert grants == (
-        {"permission-members": "read", "permission-pull-requests": "write"}
-        if job_id == "request-team"
-        else {"permission-members": "read"}
-    )
+    assert grants == {
+        "permission-members": "read",
+        "permission-pull-requests": "write",
+    }
 
 
-def test_protected_resolution_precedes_signing_and_keeps_roster_credential_separate():
-    """Both signing jobs depend on the trusted context and avoid PR artifacts."""
+def test_protected_resolution_precedes_signing():
+    """The reviewer signing job depends on the trusted context and avoids PR artifacts."""
 
     def jobs(name):
         """Load the reusable workflow's job graph."""
@@ -331,23 +319,109 @@ def test_protected_resolution_precedes_signing_and_keeps_roster_credential_separ
         == "${{ needs.resolve-pr.outputs.head_sha }}"
     )
     assert team["steps"][1]["uses"].startswith("actions/create-github-app-token@")
-    membership = jobs("_validate_codeowners_membership.yml")
-    initial = membership["extract-codeowners-users"]["steps"]
-    assert (
-        initial[0]["run"].endswith("exit 1\n")
-        and "inputs.workflow_ref" in initial[0]["if"]
-    )
-    assert initial[1]["uses"] == verifier and initial[1]["with"] == {
-        "operation": "membership"
+
+
+def membership_workflow():
+    """Load the reusable CODEOWNERS membership workflow."""
+    path = ROOT / ".github/workflows/_validate_codeowners_membership.yml"
+    return yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+
+
+def test_membership_contract_takes_the_exchange_url_instead_of_app_keys():
+    """Drop the App and protected-mode inputs while keeping the fallback and roster secrets."""
+    contract = membership_workflow()["on"]["workflow_call"]
+    assert set(contract["inputs"]) == {"workflow_ref"}
+    assert {name: spec["required"] for name, spec in contract["secrets"].items()} == {
+        "OIDC_EXCHANGE_URL": "false",
+        "NVIDIA_MANAGEMENT_ORG_PAT": "false",
+        "ROSTER_TOKEN": "false",
+        "SLACK_TEAM_CHANNEL_WEBHOOK": "false",
     }
-    assert membership["expand-codeowners-teams"]["needs"] == "extract-codeowners-users"
-    expand = membership["expand-codeowners-teams"]["steps"][1]["env"]
-    assert "!inputs.protected-pr-app &&" in expand["GH_TOKEN"]
-    roster = membership["validate-membership"]["steps"][1]
+
+
+def test_membership_team_expansion_uses_a_revoked_exchanged_token():
+    """Exchange for members:read only for teams, prefer it over the fallback, always revoke."""
+    workflow = membership_workflow()
+    jobs = workflow["jobs"]
+    assert workflow["permissions"] == {"contents": "read"}
+    expand = jobs["expand-codeowners-teams"]
+    assert expand["needs"] == "extract-codeowners-users"
+    assert expand["permissions"] == {"id-token": "write"}
+    credential, mint, lookup, revoke = expand["steps"]
+    assert credential["if"] == "needs.extract-codeowners-users.outputs.teams != '[]'"
+    assert credential["env"] == {
+        "EXCHANGE_URL": "${{ secrets.OIDC_EXCHANGE_URL }}",
+        "FALLBACK_TOKEN": "${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}",
+    }
+    assert mint["id"] == "membership-token"
+    assert mint["if"] == "steps.credential.outputs.source == 'exchange'"
+    assert mint["uses"] == "$/.github/actions/oidc-exchange"
+    assert mint["with"] == {
+        "url": "${{ secrets.OIDC_EXCHANGE_URL }}",
+        "permissions": '{"members":"read"}',
+    }
+    assert lookup["id"] == "expand"
+    assert lookup["env"]["GH_TOKEN"] == (
+        "${{ steps.credential.outputs.source == 'exchange' && "
+        "steps.membership-token.outputs.token || secrets.NVIDIA_MANAGEMENT_ORG_PAT }}"
+    )
+    assert revoke["if"] == "always() && steps.membership-token.outputs.token != ''"
+    assert revoke["uses"] == "$/.github/actions/oidc-exchange/revoke"
+    assert revoke["with"] == {"token": "${{ steps.membership-token.outputs.token }}"}
+    for name, job in jobs.items():
+        assert "environment" not in job
+        assert name == "expand-codeowners-teams" or "id-token" not in job.get(
+            "permissions", {}
+        )
+        for step in job["steps"]:
+            uses = step.get("uses", "")
+            assert not uses.startswith("actions/create-github-app-token@")
+            assert uses != "$/.github/actions/verify-review-context"
+            assert name != "expand-codeowners-teams" or "checkout@" not in uses
+    roster = jobs["validate-membership"]["steps"][1]
     assert (
         roster["with"]["github_token"]
         == "${{ secrets.ROSTER_TOKEN || secrets.NVIDIA_MANAGEMENT_ORG_PAT }}"
     )
+
+
+@pytest.mark.parametrize(
+    ("exchange_url", "fallback", "source"),
+    [
+        ("configured", "", "exchange"),
+        ("configured", "configured", "exchange"),
+        ("", "configured", "fallback"),
+        ("", "", None),
+    ],
+)
+def test_membership_credential_prefers_the_exchange(
+    tmp_path, exchange_url, fallback, source
+):
+    """Use the fallback secret only without an exchange URL, and fail without either."""
+    step = membership_workflow()["jobs"]["expand-codeowners-teams"]["steps"][0]
+    script, output = tmp_path / "select.sh", tmp_path / "output"
+    script.write_text(step["run"])
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", str(script)],
+        env={
+            "EXCHANGE_URL": exchange_url,
+            "FALLBACK_TOKEN": fallback,
+            "GITHUB_OUTPUT": str(output),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if source is None:
+        assert result.returncode == 1
+        assert result.stdout == (
+            "::error::CODEOWNERS names teams. Pass the OIDC_EXCHANGE_URL secret to "
+            "expand them.\n"
+        )
+        assert not output.exists()
+    else:
+        assert result.returncode == 0
+        assert output.read_text() == f"source={source}\n"
 
 
 @pytest.mark.parametrize(

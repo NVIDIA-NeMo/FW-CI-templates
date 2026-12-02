@@ -290,6 +290,27 @@ The shell integration tests require PyYAML 6.0.3. They use disposable local Git
 repositories and synthetic tokens to cover rejected partial App configuration,
 legacy authentication, dry-run branch pushes, and setuptools/hatch version bumps.
 
+## CI-Events tokens
+
+Use [CI-Events token](.github/actions/ci-events-token/README.md) to get a short-lived GitHub App
+token from the CI-Events token broker instead of storing an App key in the repository. The job
+needs `id-token: write`, and the broker needs a grant for the calling workflow.
+
+`_validate_codeowners_membership.yml` expands CODEOWNERS teams with a `members: read` broker token
+and revokes it when the job ends. A caller that moves to this revision must:
+
+- pin the workflow by full commit SHA;
+- grant `id-token: write` to the calling job, next to `contents: read`. Without it GitHub
+  rejects the nested job's permissions before any job starts, so the caller gets no run at all:
+  `alert-on-failure` never runs and no Slack alert is sent;
+- pass the `CI_EVENTS_EDGE_URL` secret, or keep passing `NVIDIA_MANAGEMENT_ORG_PAT` for team
+  expansion until it moves to the broker;
+- drop `membership_app_id`, `protected-pr-app`, `MEMBERSHIP_APP_PRIVATE_KEY` and
+  `PR_AUTOMATION_SIGNING_KEY`, which this workflow no longer accepts.
+
+The broker token wins when both credentials are passed. `ROSTER_TOKEN` (or
+`NVIDIA_MANAGEMENT_ORG_PAT`) remains the roster credential.
+
 ## CI failure notifications
 
 Use [Notify CI failure](.github/actions/notify-ci-failure/README.md) in a final

@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+name: Revoke CI-Events token
+description: Revoke a ci-events-token installation token; a failed revoke only warns because the token expires within an hour
+inputs:
+  token:
+    description: The token output of ci-events-token
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Revoke the CI-Events token
+      shell: bash
+      env:
+        CI_EVENTS_TOKEN: ${{ inputs.token }}
+      run: python3 -I "$GITHUB_ACTION_PATH/../broker_token.py" revoke

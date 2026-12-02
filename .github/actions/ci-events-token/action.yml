@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+name: CI-Events token
+description: Exchange the job's OIDC token for a short-lived, repository-scoped GitHub App token from the CI-Events token broker
+inputs:
+  edge-url:
+    description: CI-Events edge base URL with its API stage, from the CI_EVENTS_EDGE_URL secret; the action appends /github/token
+    required: true
+  permissions:
+    description: 'JSON object of the App permissions to request, for example {"members":"read"}'
+    required: true
+outputs:
+  token:
+    description: Masked installation token for this repository; revoke it with ci-events-token/revoke
+    value: ${{ steps.mint.outputs.token }}
+  expires-at:
+    description: Token expiry reported by GitHub
+    value: ${{ steps.mint.outputs.expires-at }}
+  request-id:
+    description: Broker request ID that names the audit record
+    value: ${{ steps.mint.outputs.request-id }}
+runs:
+  using: composite
+  steps:
+    - name: Request a token from the CI-Events broker
+      id: mint
+      shell: bash
+      env:
+        CI_EVENTS_EDGE_URL: ${{ inputs.edge-url }}
+        REQUESTED_PERMISSIONS: ${{ inputs.permissions }}
+      run: python3 -I "$GITHUB_ACTION_PATH/broker_token.py" mint

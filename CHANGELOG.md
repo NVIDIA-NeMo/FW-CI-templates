@@ -1,5 +1,39 @@
 # Changelog
 
+## [1.17.0](https://github.com/NVIDIA-NeMo/FW-CI-templates/compare/v1.16.3...v1.17.0) (2026-12-04)
+
+
+### Features
+
+* **code-freeze:** announce /cherrypick instead of cherry-pick labels ([#633](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/633)) ([fb3b45e](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/fb3b45eed8585aafae60297464a004eb209fc95a))
+* expand CODEOWNERS teams through an OIDC exchange ([#660](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/660)) ([03b8dbf](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/03b8dbf75a54aa539e1af6c1ca8c565540a02b7b))
+* **guardwords:** support a read-only catalog deploy key ([#640](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/640)) ([7c09a9e](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/7c09a9e67a5cd4f2e73803114195d6705738d6c1))
+* **reviewers:** protect app signing in default-branch workflows ([#647](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/647)) ([cddd364](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/cddd364c6a6254682f252f53fc8f7e15769bdfe0))
+* **reviewers:** verify explicit mirror handoff before selecting a writer ([#651](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/651)) ([8bc6c61](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/8bc6c61aee47c4f5642b43a392514f2a8e35c44a))
+* **review:** mirror GitHub CODEOWNERS onto GitLab native CODEOWNERS ([#653](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/653)) ([d6ad888](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/d6ad888fa420a414f9f929950e622796428b67ef))
+* **review:** reuse github review pools for gitlab merge requests ([#627](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/627)) ([6433b3b](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/6433b3b14022abe1a72da8baac638944b36e3099))
+* **triage:** reconcile community labels with repository job tokens ([#642](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/642)) ([0472fc3](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/0472fc397f9d6de36d928cae2aa270d91eb2c71d))
+* **workflows:** preserve caller policies across shared workflow updates ([#650](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/650)) ([19667c9](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/19667c9a387fc1517862bf4970514299f1abfd9d))
+* **workflows:** support protected release apps and scoped team lookups ([#636](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/636)) ([55cc544](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/55cc5446f6f10455191f78eb2c8f53bc9028aa97))
+
+
+### Bug Fixes
+
+* **ci:** declare protected reviewer keys and isolate guardwords inputs ([#648](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/648)) ([cc596ca](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/cc596cae8de0c457ebd5a7aeb5d764c549f56ffd))
+* **freeze:** isolate release writes from the selected source ([#656](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/656)) ([7b51484](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/7b51484156c3d589d362e4c3719706dcd01a0783))
+* **review:** assign reviewers to unassigned gitlab merge requests ([#631](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/631)) ([f6e8ed5](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/f6e8ed5837b263566534bf0dff0d83a7c653ca8b))
+* **reviewers:** restore workflow links in team failure alerts ([#652](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/652)) ([7cd1700](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/7cd170039b236e6a92d5cfe8307c077f8c81c84a))
+* **reviewers:** restrict pull request lookup to read access ([#654](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/654)) ([cac9f0e](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/cac9f0e66fbc558b010c470f1d5eddff2fc8d349))
+* **reviewers:** scope team review tokens to the caller repository ([#643](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/643)) ([39d60a4](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/39d60a41dbd0f21c065492160394cd4c29ec86ce))
+* **review:** let the pr-review rubric approve clean reviews ([#658](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/658)) ([d07b36d](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/d07b36d85b8ef54bc35b385cad2467cf64d9e807))
+* **review:** stop assigning gitlab reviewers from review pools ([#637](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/637)) ([8a895fc](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/8a895fc3b1e1d23866c273937e36b229cfd76729))
+* **template:** pin code freeze to the /cherrypick PSA ([#634](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/634)) ([f9af1d0](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/f9af1d0a1c995ac62b289d8f2a9733a3d15b6b77))
+* **triage:** classify community authors from the SSO roster ([#644](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/644)) ([f47f58b](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/f47f58bcf571d7dee8678e0fc5f6eec7800dadd4))
+* **triage:** remove checkout from the legacy community bot ([#646](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/646)) ([60ab30e](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/60ab30e64eef6e68648a3c6c31c7521ac686420b))
+* **triage:** verify the owner of enrolled label repositories ([#645](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/645)) ([6a00c96](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/6a00c96e7eabe93c731177dab7e649861074825e))
+* **workflows:** pass dynamic values to shell commands as data ([#638](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/638)) ([b6b4df4](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/b6b4df4160277e1048091f972eda0c51319bc845))
+* **workflows:** read approval queue state with the job token ([#639](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/639)) ([682ca61](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/682ca61a1885d50dad6a9dbefb05377f1d5c5c61))
+
 ## [1.16.3](https://github.com/NVIDIA-NeMo/FW-CI-templates/compare/v1.16.2...v1.16.3) (2026-11-16)
 
 

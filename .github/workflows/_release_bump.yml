@@ -66,7 +66,11 @@ on:
       release-environment:
         type: string
         required: false
-        description: Environment with RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY. Production opens a version bump PR for normal review; rehearsals use the job token.
+        description: Environment with RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY. Production opens a version bump PR; rehearsals use the job token.
+      merge-protected-bump:
+        type: boolean
+        default: false
+        description: Apply the generated bump to the protected default branch or a branch protected by release-branch-pattern before returning. Requires a release environment and admin-only dispatch.
       library-name:
         type: string
         required: true
@@ -159,12 +163,38 @@ jobs:
       next-version: ${{ steps.bump.outputs.next-version }}
     env:
       IS_INERT: ${{ inputs.validate-only || inputs.dry-run }}
+      AUTO_MERGE_BUMP: ${{ inputs.release-environment == '' || inputs.merge-protected-bump }}
       PACKAGING: ${{ inputs.packaging }}
       BUMP_TARGETS: ${{ inputs.bump-targets }}
       ROOT_DIR: ${{ inputs.root-dir }}
       FALLBACK_PYPROJECT_NAME: ${{ inputs.python-package }}
       FALLBACK_SRC_DIR: ${{ inputs.has-src-dir && 'src/' || '' }}
     steps:
+      - name: Check protected automatic bump configuration
+        if: inputs.merge-protected-bump && (inputs.release-environment == '' || !inputs.restrict-to-admins)
+        run: |
+          echo "::error::An automatic protected bump requires release-environment and restrict-to-admins."
+          exit 1
+
+      - name: Verify administrators for this protected bump attempt
+        if: inputs.merge-protected-bump && env.IS_INERT == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          require_admin() {
+            local actor="${1:?Missing release actor}" permission
+            permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$actor/permission" --jq '.permission')
+            if [[ "$permission" != admin ]]; then
+              echo "::error::User $actor must have repository admin permission to run this protected bump."
+              exit 1
+            fi
+          }
+          require_admin "$GITHUB_ACTOR"
+          if [[ "${GITHUB_TRIGGERING_ACTOR,,}" != "${GITHUB_ACTOR,,}" ]]; then
+            require_admin "$GITHUB_TRIGGERING_ACTOR"
+          fi
+
       - name: Create caller-supplied App token
         if: inputs.release-environment == ''
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
@@ -411,6 +441,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.release-token.outputs.token || steps.app-token.outputs.token }}
           INPUT_BRANCH: ${{ inputs.version-bump-branch }}
+          USE_VERIFIED_TARGET: ${{ inputs.merge-protected-bump }}
         run: |
           # Consumers that fall back to `github.ref_name` get a PR-derived ref
           # that is not the branch a real release would target:
@@ -418,7 +449,7 @@ jobs:
           #   - `pull-request/<pr-num>` on `push` triggers via the copy-pr-bot mirror.
           # In all those cases, fall back to the repo's default branch.
           BRANCH="$INPUT_BRANCH"
-          if [[ "$BRANCH" =~ ^[0-9]+/(merge|head)$ ]] || [[ "$BRANCH" =~ ^pull-request/[0-9]+$ ]]; then
+          if [[ "$USE_VERIFIED_TARGET" != true && ( "$BRANCH" =~ ^[0-9]+/(merge|head)$ || "$BRANCH" =~ ^pull-request/[0-9]+$ ) ]]; then
             BRANCH=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.default_branch')
             echo "::warning::version-bump-branch resolved to PR-derived ref '$INPUT_BRANCH'; falling back to default branch '$BRANCH'."
           fi
@@ -432,10 +463,12 @@ jobs:
         if: env.IS_INERT == 'false'
         env:
           GH_TOKEN: ${{ steps.release-token.outputs.token || steps.app-token.outputs.token }}
-          BUMP_BRANCH_PREFIX: ${{ inputs.release-environment != '' && 'release-bump' || 'deploy-release' }}
+          VERIFY_BUMP: ${{ inputs.merge-protected-bump }}
+          RELEASE_SHA: ${{ inputs.release-ref }}
+          BUMP_BRANCH_PREFIX: ${{ env.AUTO_MERGE_BUMP == 'true' && 'deploy-release' || 'release-bump' }}
           BUMP_TITLE: "beep boop 🤖: Bumping ${{ inputs.library-name }} to v${{ steps.bump.outputs.next-version }}"
           BUMP_BODY: "This is an automated PR to bump ${{ inputs.library-name }} to v${{ steps.bump.outputs.next-version }}."
-          CI_SKIP_SUFFIX: ${{ inputs.release-environment == '' && ' [skip ci]' || '' }}
+          CI_SKIP_SUFFIX: ${{ env.AUTO_MERGE_BUMP == 'true' && ' [skip ci]' || '' }}
         run: |
           cd -- "$GITHUB_RUN_ID"
           cd -- "$ROOT_DIR"
@@ -445,11 +478,27 @@ jobs:
 
           TMP_BRANCH="$BUMP_BRANCH_PREFIX/$(uuidgen)"
           git checkout -b "$TMP_BRANCH"
+          if [[ "$VERIFY_BUMP" == true ]]; then
+            test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+            git diff --cached --quiet
+          fi
           while IFS= read -r -d '' f; do
             [[ -n "$f" ]] && git --literal-pathspecs add -- "$f"
           done < "$RUNNER_TEMP/bumped-files"
 
-          git commit -s -m "$BUMP_TITLE$CI_SKIP_SUFFIX" || echo "No changes to commit"
+          if [[ "$VERIFY_BUMP" == true ]]; then
+            bump_tree=$(git write-tree)
+          fi
+          if ! git commit -s -m "$BUMP_TITLE$CI_SKIP_SUFFIX"; then
+            if [[ "$VERIFY_BUMP" == true ]]; then exit 1; fi
+            echo "No changes to commit"
+          fi
+          if [[ "$VERIFY_BUMP" == true ]]; then
+            test "$(git rev-parse HEAD^)" = "$RELEASE_SHA"
+            test "$(git rev-parse 'HEAD^{tree}')" = "$bump_tree"
+            printf 'BUMP_COMMIT=%s\n' "$(git rev-parse HEAD)" | tee -a "$GITHUB_ENV"
+            exit 0
+          fi
           git push -u origin "$TMP_BRANCH"
           echo "TMP_BRANCH=$TMP_BRANCH" | tee -a "$GITHUB_ENV"
 
@@ -462,6 +511,27 @@ jobs:
           PR_NUMBER="${PR_URL##*/}"
           echo "PR_NUMBER=$PR_NUMBER" | tee -a "$GITHUB_ENV"
           echo "Version bump pull request: $PR_URL" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check out the protected bump implementation
+        if: env.IS_INERT == 'false' && inputs.merge-protected-bump
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: release-automation
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Apply protected version bump
+        if: env.IS_INERT == 'false' && inputs.merge-protected-bump
+        env:
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          RELEASE_APP_SLUG: ${{ steps.release-token.outputs.app-slug }}
+          BUMP_TITLE: "beep boop 🤖: Bumping ${{ inputs.library-name }} to v${{ steps.bump.outputs.next-version }}"
+          BUMP_BODY: "This is an automated PR to bump ${{ inputs.library-name }} to v${{ steps.bump.outputs.next-version }}."
+        run: |
+          cd -- "$GITHUB_RUN_ID"
+          python3 -I "$GITHUB_WORKSPACE/release-automation/.github/scripts/apply_protected_bump.py"
 
       - name: Merge deploy-release branch into target
         if: env.IS_INERT == 'false' && inputs.release-environment == ''

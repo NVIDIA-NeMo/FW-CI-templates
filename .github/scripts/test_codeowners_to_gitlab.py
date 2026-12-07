@@ -113,6 +113,43 @@ class TranslateTests(unittest.TestCase):
         same = translate("/secret/ @ORG/TEAM", {"@Org/Team": "@grp/one", "@org/team": "@GRP/one"})
         self.assertIn("/secret/ @grp/one", same.lower(), "aliases naming the same group are allowed")
 
+    def test_known_service_account_maps_without_a_consumer_entry(self):
+        for owner in ("@svcnvidia-nemo-ci", "@SVCNVIDIA-NEMO-CI"):
+            with self.subTest(owner=owner):
+                out = translate(f"/agents/ @org/sec {owner}", MAP)
+                self.assertEqual(out, HEADER + "\n/agents/ @grp/sec @svcnvidia-nemo\n")
+
+    def test_consumer_mapping_overrides_the_service_account_default(self):
+        for owner in ("@svcnvidia-nemo-ci", "@SVCNVIDIA-NEMO-CI"):
+            with self.subTest(owner=owner):
+                out = translate("/agents/ @svcnvidia-nemo-ci", {owner: "@local-ci"})
+                self.assertEqual(out, HEADER + "\n/agents/ @local-ci\n")
+
+    def test_service_account_alias_preserves_suggested_rule_policy(self):
+        text = "/agents/ @org/sec\n# suggest: /docs/ @svcnvidia-nemo-ci"
+        self.assertEqual(translate(text, MAP), HEADER + "\n/agents/ @grp/sec\n")
+        self.assertIn("^[Suggested]\n/docs/ @svcnvidia-nemo\n", translate(text, MAP, include_suggested=True))
+
+    def test_other_service_accounts_and_teams_still_require_mapping(self):
+        for owner in ("@unknown-ci", "@svcnvidia-nemo-ci-other", "@svcnvidia-nemo-ci/team", "@org/unknown"):
+            with self.subTest(owner=owner), self.assertRaisesRegex(ValueError, "owners without a GitLab mapping"):
+                translate(f"/agents/ @svcnvidia-nemo-ci {owner}", MAP)
+
+    def test_service_account_alias_does_not_hide_malformed_maps(self):
+        with self.assertRaisesRegex(ValueError, "single @user or @group/path mentions"):
+            translate("/agents/ @svcnvidia-nemo-ci", {"@svcnvidia-nemo-ci": ""})
+        with self.assertRaisesRegex(ValueError, "differ only by case"):
+            translate(
+                "/agents/ @svcnvidia-nemo-ci",
+                {"@svcnvidia-nemo-ci": "@one", "@SVCNVIDIA-NEMO-CI": "@two"},
+            )
+
+    def test_check_detects_the_missing_service_account_owner(self):
+        text = "/agents/ @org/sec @svcnvidia-nemo-ci"
+        expected = HEADER + "\n/agents/ @grp/sec @svcnvidia-nemo\n"
+        self.assertEqual(check(text, MAP, expected), "")
+        self.assertIn("+/agents/ @grp/sec @svcnvidia-nemo", check(text, MAP, expected.replace(" @svcnvidia-nemo", "")))
+
     def test_unmapped_owner_is_refused(self):
         with self.assertRaisesRegex(ValueError, "owners without a GitLab mapping: @org/unknown"):
             translate("/x @org/unknown", MAP)
@@ -297,6 +334,19 @@ class CliTests(unittest.TestCase):
                 with patch("codeowners_to_gitlab.github_team_usernames") as teams:
                     self.assertEqual(self.run_cli("members", str(root / "map.json"), "--gitlab-host", "h")[0], 2)
                 teams.assert_not_called()
+
+    def test_generate_and_check_use_the_service_account_alias(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            github, team_map, gitlab = (root / name for name in ("github", "map.json", "gitlab"))
+            github.write_text("/agents/ @org/sec @svcnvidia-nemo-ci\n")
+            team_map.write_text(json.dumps(MAP))
+            expected = HEADER + "\n/agents/ @grp/sec @svcnvidia-nemo\n"
+            self.assertEqual(self.run_cli("generate", str(github), str(team_map)), (0, expected))
+            gitlab.write_text(expected)
+            self.assertEqual(self.run_cli("check", str(github), str(team_map), str(gitlab))[0], 0)
+            gitlab.write_text(expected.replace(" @svcnvidia-nemo", ""))
+            self.assertEqual(self.run_cli("check", str(github), str(team_map), str(gitlab))[0], 1)
 
     def test_members_cli_reports_problems_and_exit_code(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -184,7 +184,9 @@ flowchart LR
 - `generate GITHUB_FILE TEAM_MAP` prints the GitLab file. Enforced lines go into
   GitLab's unnamed default section, so "last match wins" stays global as on
   GitHub. `# suggest:` lines are dropped (`--include-suggested` emits them as one
-  optional section). An owner missing from the map is an error, never a silent drop.
+  optional section). The known NVIDIA CI service account `@svcnvidia-nemo-ci`
+  maps to `@svcnvidia-nemo` by default; an explicit consumer entry overrides that
+  alias. Every other owner missing from the map is an error, never a silent drop.
 - `check GITHUB_FILE TEAM_MAP GITLAB_FILE` exits 1 with a diff when the committed
   GitLab file is stale. Run it in GitLab merge-request pipelines.
 - `members TEAM_MAP --gitlab-host HOST` exits 1 when a GitHub team member is not a

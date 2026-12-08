@@ -15,8 +15,8 @@ The enforced GitHub lines become GitLab's unnamed default section, so "last matc
 wins" stays global exactly as on GitHub. `# suggest:` lines are advisory on GitHub
 and are dropped; `--include-suggested` emits them as one optional section instead.
 Anything that cannot be mirrored faithfully is an error, never a silent drop: an
-owner missing from the team map, an owner-less line (GitLab cannot un-own a path
-that an earlier line owns), or non-CODEOWNERS syntax.
+owner missing from the team map or known service-account aliases, an owner-less
+line (GitLab cannot un-own a path that an earlier line owns), or non-CODEOWNERS syntax.
 
 `members` compares GitHub teams with the direct members of the mapped GitLab
 groups (only direct members with Developer access or higher count as code owners
@@ -45,6 +45,9 @@ from codeowners_suggestions import parse_codeowners  # noqa: E402
 HEADER = "# GENERATED from .github/CODEOWNERS by codeowners_to_gitlab.py -- do not edit by hand."
 EMAIL_DOMAIN = "@nvidia.com"
 DEVELOPER = 30
+# The NVIDIA CI service uses different account names on GitHub and GitLab.
+# Consumer mappings may override this default for their GitLab installation.
+SERVICE_ACCOUNT_ALIASES = {"@svcnvidia-nemo-ci": "@svcnvidia-nemo"}
 Members = tuple[set[str], list[str]]  # usernames, problems
 MENTION = re.compile(r"^@[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$")  # @user or @group/sub/group
 
@@ -110,7 +113,7 @@ def translate(github_text: str, team_map: dict[str, str], *, include_suggested: 
     """
     validate_team_map(team_map)
     parsed = parse_codeowners(github_text)
-    mapping = {github.casefold(): gitlab for github, gitlab in team_map.items()}
+    mapping = {**SERVICE_ACCOUNT_ALIASES, **{github.casefold(): gitlab for github, gitlab in team_map.items()}}
     kinds = ["enforced_rules"] + (["suggest_rules"] if include_suggested else [])
     rules = [(kind, rule, _owners(rule)) for kind in kinds for rule in parsed[kind]]
     unowned = [rule["pattern"] for _, rule, owners in rules if not owners]

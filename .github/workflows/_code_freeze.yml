@@ -13,6 +13,12 @@
 # limitations under the License.
 name: "Code freeze"
 
+# A live freeze writes the release branch and the version bump PR through the
+# organization's CI-Events release writer, which holds the release App key. The
+# request job sends the inputs, the repository settings and an OIDC token. The
+# writer only acts for a caller its policy names: the caller's freeze workflow
+# on its protected source branch, pinning this workflow by commit SHA, in the
+# named environment. The calling job must grant id-token: write.
 on:
   workflow_call:
     inputs:
@@ -33,39 +39,20 @@ on:
       freeze-commit:
         type: string
         description: Commit SHA to use for cut-off
-      reviewed-freeze:
-        type: boolean
-        default: false
-        description: Read literal setuptools versions and authorize live freezes against reviewed release histories
       freeze-source-branch:
         type: string
         required: false
         default: ""
-        description: Require dispatch and cutoff ancestry on this branch. Omit for a reviewed Release App freeze from main to select reviewed maintenance history.
+        description: Branch the freeze is dispatched from; the cutoff must be on it and the version bump PR targets it
       dry-run:
         type: boolean
         description: Dry-run code-freeze
         default: true
-      use-pat:
-        required: false
-        description: "Deprecated: use app-id and BOT_KEY for authentication"
-        type: boolean
-        default: false
-      app-id:
-        required: false
-        description: GitHub App ID used for branch pushes and version-bump PRs
-        type: string
-        default: ""
-      environment-name:
-        required: false
-        description: Job environment; empty preserves the legacy use-pat selection
-        type: string
-        default: ""
       release-environment:
         required: false
         type: string
         default: ""
-        description: Protected environment providing RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY for manual freezes
+        description: Protected environment a live freeze runs in; the release writer policy names it
       packaging:
         required: false
         description: "Packaging tool (supported: setuptools, hatch)"
@@ -87,326 +74,80 @@ on:
         type: string
         default: dev0
     secrets:
+      OIDC_EXCHANGE_URL:
+        description: Base URL of the organization's OIDC exchange service, which also routes release writer requests
+        required: true
       SLACK_WEBHOOK:
         required: true
       SLACK_WEBHOOK_ADMIN:
         required: true
-      PAT:
-        required: false
-      BOT_KEY:
-        required: false
-      RELEASE_APP_PRIVATE_KEY:
-        required: false
     outputs:
       release-branch:
         description: "Released version (same as its branch name)"
-        value: ${{ jobs.reviewed.outputs.release-branch || jobs.create-release-branch.outputs.version }}
-
-defaults:
-  run:
-    shell: bash -x -e -u -o pipefail {0}
+        value: ${{ jobs.request-freeze.outputs.release-branch }}
+      cutoff:
+        description: Commit SHA the release branch points to
+        value: ${{ jobs.request-freeze.outputs.cutoff }}
+      version:
+        description: Next version bumped on the source branch
+        value: ${{ jobs.request-freeze.outputs.version }}
+      pull-request-number:
+        description: Number of the version bump PR; empty for a dry run
+        value: ${{ jobs.request-freeze.outputs.pull-request-number }}
+      pull-request-url:
+        description: URL of the version bump PR; empty for a dry run
+        value: ${{ jobs.request-freeze.outputs.pull-request-url }}
+      pull-request-operation:
+        description: created or updated; empty for a dry run
+        value: ${{ jobs.request-freeze.outputs.pull-request-operation }}
 
 jobs:
-  reviewed:
-    if: inputs.reviewed-freeze
-    uses: ./.github/workflows/_reviewed_code_freeze.yml
-    with:
-      library-name: ${{ inputs.library-name }}
-      python-package: ${{ inputs.python-package }}
-      has-src-dir: ${{ inputs.has-src-dir }}
-      freeze-commit: ${{ inputs.freeze-commit }}
-      release-type: ${{ inputs.release-type }}
-      freeze-source-branch: ${{ inputs.freeze-source-branch }}
-      dry-run: ${{ inputs.dry-run }}
-      app-id: ${{ inputs.app-id }}
-      environment: ${{ inputs.release-environment || inputs.environment-name }}
-      use-release-app: ${{ inputs.release-environment != '' }}
-      supported-configuration: ${{ !inputs.use-pat && inputs.packaging == 'setuptools' && inputs.release-branch-prefix == '' && inputs.next-pre-release == '' && inputs.next-dev == '' }}
-    secrets:
-      BOT_KEY: ${{ !inputs.dry-run && inputs.release-environment == '' && secrets.BOT_KEY || '' }}
-      RELEASE_APP_PRIVATE_KEY: ${{ !inputs.dry-run && inputs.release-environment != '' && secrets.RELEASE_APP_PRIVATE_KEY || '' }}
-
-  resolve-freeze-commit:
-    if: ${{ !inputs.reviewed-freeze }}
+  request-freeze:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      id-token: write
+    environment:
+      name: ${{ (inputs.release-environment != '' && inputs.dry-run && 'public') || inputs.release-environment || 'public' }}
+      deployment: false
     outputs:
-      sha: ${{ steps.resolve.outputs.sha }}
+      release-branch: ${{ steps.writer.outputs.release-branch }}
+      cutoff: ${{ steps.writer.outputs.cutoff }}
+      version: ${{ steps.writer.outputs.version }}
+      pull-request-number: ${{ steps.writer.outputs.pull-request-number }}
+      pull-request-url: ${{ steps.writer.outputs.pull-request-url }}
+      pull-request-operation: ${{ steps.writer.outputs.pull-request-operation }}
     steps:
-      - name: Resolve freeze cutoff
-        id: resolve
-        uses: $/.github/actions/resolve-freeze-commit
+      - name: Request the code freeze from the release writer
+        id: writer
+        uses: $/.github/actions/release-writer
         with:
-          protected-dispatch: ${{ inputs.release-environment != '' }}
-          freeze-source-branch: ${{ inputs.freeze-source-branch }}
+          url: ${{ secrets.OIDC_EXCHANGE_URL }}
+          release-type: ${{ inputs.release-type }}
           freeze-commit: ${{ inputs.freeze-commit }}
-
-  create-release-branch:
-    needs: resolve-freeze-commit
-    if: inputs.freeze-source-branch == '' || needs.resolve-freeze-commit.outputs.sha != ''
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.release-branch.outputs.version }}
-    env:
-      DRY_RUN: ${{ inputs.dry-run }}
-      SRC_DIR: ${{ inputs.has-src-dir && 'src/' || '' }}
-      PYPROJECT_NAME: ${{ inputs.python-package }}
-      RELEASE_BRANCH_PREFIX: ${{ inputs.release-branch-prefix }}
-    environment:
-      name: ${{ (inputs.release-environment != '' && inputs.dry-run && 'public') || inputs.release-environment || inputs.environment-name || (inputs.use-pat && 'main' || 'public') }}
-      deployment: false
-    steps:
-      - name: Generate GitHub App token
-        if: (inputs.release-environment != '' && !inputs.dry-run) || (inputs.release-environment == '' && inputs.app-id != '')
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ inputs.release-environment == '' && inputs.app-id || vars.RELEASE_APP_ID }}
-          private-key: ${{ secrets[inputs.release-environment == '' && 'BOT_KEY' || 'RELEASE_APP_PRIVATE_KEY'] }}
-          permission-contents: write
-          permission-administration: ${{ inputs.release-environment == '' && 'write' || 'read' }}
-
-      - name: Select GitHub token
-        id: github-token
-        shell: bash --noprofile --norc -euo pipefail {0}
-        env:
-          RELEASE_ENVIRONMENT: ${{ inputs.release-environment }}
-          RELEASE_APP_ID: ${{ vars.RELEASE_APP_ID }}
-          DRY_RUN: ${{ inputs.dry-run }}
-          APP_ID: ${{ inputs.app-id }}
-          BOT_KEY: ${{ inputs.release-environment == '' && secrets.BOT_KEY || '' }}
-          APP_TOKEN: ${{ steps.app-token.outputs.token }}
-          LEGACY_TOKEN: ${{ inputs.release-environment == '' && inputs.use-pat && secrets.PAT || github.token }}
-        run: |
-          if [[ -n "$RELEASE_ENVIRONMENT" && "$DRY_RUN" != true ]]; then
-            if [[ ! "$RELEASE_APP_ID" =~ ^[1-9][0-9]*$ || -z "$APP_TOKEN" ]]; then
-              echo "::error::The protected environment requires a valid release App ID and installation token."
-              exit 1
-            fi
-            TOKEN="$APP_TOKEN"
-          elif [[ -z "$RELEASE_ENVIRONMENT" && ( -n "$APP_ID" || -n "$BOT_KEY" ) ]]; then
-            if [[ -z "$APP_ID" || -z "$BOT_KEY" || -z "$APP_TOKEN" ]]; then
-              echo "::error::App authentication requires app-id, BOT_KEY, and a minted token"
-              exit 1
-            fi
-            TOKEN="$APP_TOKEN"
-          else
-            TOKEN="$LEGACY_TOKEN"
-          fi
-          echo "::add-mask::$TOKEN"
-          printf 'token=%s\n' "$TOKEN" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          path: ${{ github.run_id }}
-          fetch-depth: 0
-          token: ${{ steps.github-token.outputs.token }}
-          ref: ${{ inputs.freeze-source-branch == '' && inputs.freeze-commit || needs.resolve-freeze-commit.outputs.sha }}
-
-      - name: Get release branch ref
-        id: release-branch
-        env:
-          RELEASE_ENVIRONMENT: ${{ inputs.release-environment }}
-        run: |
-          cd -- "$GITHUB_RUN_ID"
-
-          PACKAGE_INFO_FILE="$SRC_DIR${PYPROJECT_NAME//.//}/package_info.py"
-
-          sed -i "/^PRE_RELEASE/c\PRE_RELEASE = ''" -- "$PACKAGE_INFO_FILE"
-          sed -i "/^DEV/c\DEV = ''" -- "$PACKAGE_INFO_FILE"
-
-          cd -- "$SRC_DIR${PYPROJECT_NAME//.//}"
-
-          VERSION=$(python -c "import package_info; print(f\"{package_info.MAJOR}.{package_info.MINOR}.{package_info.PATCH}\")")
-          RELEASE_BRANCH="${RELEASE_BRANCH_PREFIX}r${VERSION}"
-          if [[ "$RELEASE_BRANCH" == -* ]] || ! git check-ref-format "refs/heads/$RELEASE_BRANCH"; then
-            echo "::error::The computed release branch must be a valid branch name."
-            exit 1
-          fi
-          echo "version=${RELEASE_BRANCH}" | tee -a "$GITHUB_OUTPUT"
-
-          git switch --force-create "${RELEASE_BRANCH}"
-
-          if [[ "$DRY_RUN" != "true" && -z "$RELEASE_ENVIRONMENT" ]]; then
-            git push -u origin "${RELEASE_BRANCH}" --force
-          fi
-
-      - name: Create protected release branch
-        if: inputs.release-environment != '' && !inputs.dry-run
-        working-directory: ${{ github.run_id }}
-        env:
-          RELEASE_BRANCH: ${{ steps.release-branch.outputs.version }}
-          CUTOFF_SHA: ${{ needs.resolve-freeze-commit.outputs.sha }}
-        run: |
-          ref="refs/heads/$RELEASE_BRANCH"
-          if [[ ! "$CUTOFF_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::The release branch requires a verified commit SHA."
-            exit 1
-          fi
-          if [[ "$ref" == "$GITHUB_REF" ]] || ! git check-ref-format "$ref"; then
-            echo "::error::The release destination must be a valid branch other than the freeze source."
-            exit 1
-          fi
-          if git push --force-with-lease="$ref:" origin "$CUTOFF_SHA:$ref"; then
-            exit 0
-          fi
-          current=$(git ls-remote --refs origin "$ref")
-          if [[ "$current" == "$CUTOFF_SHA"$'\t'"$ref" ]]; then
-            echo "The release branch already points to the verified cutoff."
-            exit 0
-          fi
-          echo "::error::Could not create $ref at $CUTOFF_SHA. If the branch exists, its tip must match the verified cutoff."
-          exit 1
-
-  bump-next-version:
-    runs-on: ubuntu-latest
-    needs: [create-release-branch]
-    environment:
-      name: ${{ (inputs.release-environment != '' && inputs.dry-run && 'public') || inputs.release-environment }}
-      deployment: false
-    env:
-      SRC_DIR: ${{ inputs.has-src-dir && 'src/' || '' }}
-      PYPROJECT_NAME: ${{ inputs.python-package }}
-    steps:
-      - name: Generate GitHub App token
-        if: (inputs.release-environment != '' && !inputs.dry-run) || (inputs.release-environment == '' && inputs.app-id != '')
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ inputs.release-environment == '' && inputs.app-id || vars.RELEASE_APP_ID }}
-          private-key: ${{ secrets[inputs.release-environment == '' && 'BOT_KEY' || 'RELEASE_APP_PRIVATE_KEY'] }}
-          permission-contents: write
-          permission-pull-requests: write
-
-      - name: Select GitHub token
-        id: github-token
-        shell: bash --noprofile --norc -euo pipefail {0}
-        env:
-          RELEASE_ENVIRONMENT: ${{ inputs.release-environment }}
-          RELEASE_APP_ID: ${{ vars.RELEASE_APP_ID }}
-          DRY_RUN: ${{ inputs.dry-run }}
-          APP_ID: ${{ inputs.app-id }}
-          BOT_KEY: ${{ inputs.release-environment == '' && secrets.BOT_KEY || '' }}
-          APP_TOKEN: ${{ steps.app-token.outputs.token }}
-          LEGACY_TOKEN: ${{ inputs.release-environment == '' && inputs.use-pat && secrets.PAT || github.token }}
-        run: |
-          if [[ -n "$RELEASE_ENVIRONMENT" && "$DRY_RUN" != true ]]; then
-            if [[ ! "$RELEASE_APP_ID" =~ ^[1-9][0-9]*$ || -z "$APP_TOKEN" ]]; then
-              echo "::error::The protected environment requires a valid release App ID and installation token."
-              exit 1
-            fi
-            TOKEN="$APP_TOKEN"
-          elif [[ -z "$RELEASE_ENVIRONMENT" && ( -n "$APP_ID" || -n "$BOT_KEY" ) ]]; then
-            if [[ -z "$APP_ID" || -z "$BOT_KEY" || -z "$APP_TOKEN" ]]; then
-              echo "::error::App authentication requires app-id, BOT_KEY, and a minted token"
-              exit 1
-            fi
-            TOKEN="$APP_TOKEN"
-          else
-            TOKEN="$LEGACY_TOKEN"
-          fi
-          echo "::add-mask::$TOKEN"
-          printf 'token=%s\n' "$TOKEN" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          path: ${{ github.run_id }}
-          fetch-depth: 0
-          fetch-tags: true
-          ref: main
-          token: ${{ steps.github-token.outputs.token }}
-          persist-credentials: false
-
-      - name: Bump version
-        id: bump-version
-        env:
-          PACKAGING: ${{ inputs.packaging }}
-          NEXT_PRERELEASE: ${{ inputs.next-pre-release }}
-          NEXT_DEV: ${{ inputs.next-dev }}
-          RELEASE_TYPE: ${{ inputs.release-type }}
-        run: |
-          cd -- "$GITHUB_RUN_ID"
-
-          cd -- "$SRC_DIR${PYPROJECT_NAME//.//}"
-
-          python - <<'PY'
-          import os
-          import re
-          import uuid
-          from pathlib import Path
-
-          import package_info
-
-          major = int(str(package_info.MAJOR), 10)
-          minor = int(str(package_info.MINOR), 10)
-          if os.environ["RELEASE_TYPE"] == "major":
-              major, minor = major + 1, 0
-          else:
-              minor += 1
-          prerelease = os.environ["NEXT_PRERELEASE"]
-          dev = os.environ["NEXT_DEV"]
-          version = f"{major}.{minor}.0{prerelease}" + (f".{dev}" if dev else "")
-
-          packaging = os.environ["PACKAGING"]
-          if packaging in ("setuptools", "hatch"):
-              fields = {"MAJOR": major, "MINOR": minor, "PATCH": 0, "PRE_RELEASE": prerelease, "DEV": dev}
-              if packaging == "hatch":
-                  fields = {"__version__": version}
-              assignments = re.compile(r"^(" + "|".join(fields) + r")\b[^\r\n]*", re.MULTILINE)
-              path = Path("package_info.py")
-              with path.open("r+", encoding="utf-8", newline="") as source:
-                  updated = assignments.sub(lambda match: f"{match[1]} = {fields[match[1]]!r}", source.read())
-                  source.seek(0)
-                  source.write(updated)
-                  source.truncate()
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              if "\n" in version or "\r" in version:
-                  delimiter = uuid.uuid4().hex
-                  print(f"version<<{delimiter}\n{version}\n{delimiter}", file=output)
-              else:
-                  print(f"version={version}", file=output)
-          PY
-
-      - name: Create Version Bump PR
-        uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8
-        id: create-pull-request
-        if: ${{ inputs.dry-run != true }}
-        with:
-          token: ${{ inputs.release-environment == '' && inputs.app-id == '' && github.token || steps.github-token.outputs.token }}
-          path: ${{ github.run_id }}
-          branch: ci/bump-${{ steps.bump-version.outputs.version }}
-          title: "Version bump to `${{ steps.bump-version.outputs.version }}`"
-          body: |
-            🚀 Version bump ${{ inputs.library-name }} to `${{ steps.bump-version.outputs.version }}`
-          commit-message: "[🤖]: Howdy folks, let's bump ${{ inputs.library-name }} to `${{ steps.bump-version.outputs.version }}` !"
-          signoff: true
-          assignees: okoenig
+          dry-run: ${{ inputs.dry-run }}
+          library-name: ${{ inputs.library-name }}
+          python-package: ${{ inputs.python-package }}
+          has-src-dir: ${{ inputs.has-src-dir }}
+          freeze-source-branch: ${{ inputs.freeze-source-branch }}
+          packaging: ${{ inputs.packaging }}
+          release-branch-prefix: ${{ inputs.release-branch-prefix }}
+          next-pre-release: ${{ inputs.next-pre-release }}
+          next-dev: ${{ inputs.next-dev }}
 
   notify:
     runs-on: ubuntu-latest
-    needs: [reviewed, create-release-branch, bump-next-version]
-    if: >-
-      !cancelled() && (
-        needs.reviewed.result == 'success' ||
-        (needs.create-release-branch.result == 'success' && needs.bump-next-version.result == 'success'))
+    needs: [request-freeze]
+    permissions:
+      contents: read
     environment:
       name: ${{ inputs.dry-run == true && 'public' || 'main' }}
       deployment: false
     env:
       SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
-      RELEASE_BRANCH: ${{ needs.reviewed.outputs.release-branch || needs.create-release-branch.outputs.version }}
+      RELEASE_BRANCH: ${{ needs.request-freeze.outputs.release-branch }}
       SLACK_WEBHOOK_ADMIN: "<!subteam^${{ secrets.SLACK_WEBHOOK_ADMIN }}>"
     steps:
-      - name: Authorize live freeze announcement
-        if: inputs.reviewed-freeze && !inputs.dry-run
-        uses: $/.github/actions/reviewed-code-freeze
-        with:
-          operation: actors
-          token: ${{ github.token }}
       - name: Send Slack alert
         uses: $/.github/actions/send-slack-alert
         with:

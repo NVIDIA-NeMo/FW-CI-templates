@@ -32,18 +32,24 @@ on:
         description: Dry-run of code-freeze
         required: false
         default: true
+permissions:
+  contents: read
+
 jobs:
   code-freeze:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_code_freeze.yml@fb3b45eed8585aafae60297464a004eb209fc95a # code freeze: /cherrypick PSA
+    permissions:
+      contents: read
+      id-token: write
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_code_freeze.yml@38ea3984ef0280c6791e5ce30256f499c361cb78 # code freeze: CI-Events release writer
     with:
-      app-id: {% raw %}${{ vars.BOT_ID }}{% endraw %}
-      environment-name: public
+      release-environment: release
       library-name: {{cookiecutter.project_slug}}
       python-package: {{cookiecutter.package_name}}
       release-type: {% raw %}${{ inputs.release-type }}{% endraw %}
+      freeze-source-branch: main
       freeze-commit: {% raw %}${{ inputs.freeze-commit }}{% endraw %}
       dry-run: {% raw %}${{ inputs.dry-run }}{% endraw %}
     secrets:
-      BOT_KEY: {% raw %}${{ secrets.BOT_KEY }}{% endraw %}
+      OIDC_EXCHANGE_URL: {% raw %}${{ secrets.OIDC_EXCHANGE_URL }}{% endraw %}
       SLACK_WEBHOOK: {% raw %}${{ secrets.SLACK_RELEASE_ENDPOINT }}{% endraw %}
       SLACK_WEBHOOK_ADMIN: {% raw %}${{ secrets.SLACK_WEBHOOK_ADMIN }}{% endraw %}

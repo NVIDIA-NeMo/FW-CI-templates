@@ -3,15 +3,19 @@
 """Check the code freeze workflow's request job, outputs and unchanged announcement."""
 
 import importlib.util
+import json
+import re
 from pathlib import Path
 
 import pytest
 import yaml
+from jinja2 import Environment, StrictUndefined
 
 from test_release_identity import expression
 
 
 ROOT = Path(__file__).resolve().parents[1]
+TEMPLATE = ROOT / "github_repo_template"
 WORKFLOW_PATH = ROOT / ".github/workflows/_code_freeze.yml"
 ACTION_PATH = ROOT / ".github/actions/release-writer"
 WORKFLOW = yaml.load(WORKFLOW_PATH.read_text(), Loader=yaml.BaseLoader)
@@ -181,3 +185,33 @@ def test_notify_announces_the_freeze_like_today():
         "message": SLACK_MESSAGE,
         "webhook": "${{ env.SLACK_WEBHOOK }}",
     }
+
+
+def rendered_template_caller():
+    """Render the starter repository's freeze workflow with the default configuration."""
+    environment = Environment(undefined=StrictUndefined)
+    context = {}
+    for key, value in json.loads((TEMPLATE / "cookiecutter.json").read_text()).items():
+        context[key] = environment.from_string(value).render(cookiecutter=context)
+    source = (
+        TEMPLATE / "{{cookiecutter.project_slug}}/.github/workflows/release-freeze.yml"
+    ).read_text()
+    rendered = environment.from_string(source).render(cookiecutter=context)
+    return yaml.load(rendered, Loader=yaml.BaseLoader)
+
+
+def test_starter_repository_calls_the_release_writer_freeze():
+    """Grant the OIDC permission, pass the exchange URL and only inputs the workflow has."""
+    caller = rendered_template_caller()
+    assert caller["permissions"] == {"contents": "read"}
+    job = caller["jobs"]["code-freeze"]
+    assert job["permissions"] == {"contents": "read", "id-token": "write"}
+    assert re.fullmatch(
+        r"NVIDIA-NeMo/FW-CI-templates/\.github/workflows/_code_freeze\.yml@[0-9a-f]{40}",
+        job["uses"],
+    )
+    assert set(job["with"]) <= set(CONTRACT["inputs"])
+    assert job["with"]["freeze-source-branch"] == "main"
+    assert job["with"]["release-environment"] == "release"
+    assert set(job["secrets"]) == set(CONTRACT["secrets"])
+    assert job["secrets"]["OIDC_EXCHANGE_URL"] == "${{ secrets.OIDC_EXCHANGE_URL }}"

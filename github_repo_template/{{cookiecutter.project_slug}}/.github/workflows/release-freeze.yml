@@ -40,7 +40,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_code_freeze.yml@38ea3984ef0280c6791e5ce30256f499c361cb78 # code freeze: CI-Events release writer
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_code_freeze.yml@047b0f983460f54757402f8b92af6d54c59cead1 # code freeze: CI-Events release writer
     with:
       release-environment: release
       library-name: {{cookiecutter.project_slug}}

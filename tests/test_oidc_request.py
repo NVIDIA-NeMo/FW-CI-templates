@@ -731,7 +731,7 @@ def test_missing_oidc_token_fails_before_posting(stub, tmp_path, oidc):
     "url",
     [
         "http://127.0.0.1/stage",
-        "https://user:pass@127.0.0.1/stage",
+        "https://user:pass@127.0.0.1/stage",  # pragma: allowlist secret
         "https://127.0.0.1/stage?x=1",
         "https://127.0.0.1/stage#frag",
         "https://127.0.0.1:0/stage",

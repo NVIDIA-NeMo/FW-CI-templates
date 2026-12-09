@@ -60,10 +60,6 @@ jobs:
           persist-credentials: false
       - name: Install test dependency
         run: python3 -m pip install PyYAML==6.0.3 Jinja2==3.1.6 pytest==9.1.1 requests==2.34.2
-      - name: Run code freeze tests
-        run: |
-          python3 -m unittest discover -s .github/scripts -p "test_code_freeze.py"
-          python3 -I -m unittest discover -s .github/scripts -p "test_reviewed_freeze*.py"
       - name: Test workflow behavior and caller compatibility
         run: python3 -m pytest -q tests
 

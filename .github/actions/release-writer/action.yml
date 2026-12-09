@@ -1,0 +1,88 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+name: Release writer code freeze
+description: Ask the organization's CI-Events release writer to freeze a release for this run and report the release branch and version bump PR
+inputs:
+  url:
+    description: Base URL of the OIDC exchange service, from the OIDC_EXCHANGE_URL secret; the action appends /github/release
+    required: true
+  release-type:
+    description: Type of release (major|minor); anything but major bumps the minor version
+    required: false
+    default: ""
+  freeze-commit:
+    description: Commit, branch or tag on the source branch to freeze; empty or the source branch name freezes the dispatch commit
+    required: false
+    default: ""
+  dry-run:
+    description: Plan the freeze without creating the branch or the bump PR (true or false)
+    required: false
+    default: "true"
+  library-name:
+    description: Library name used in the bump PR
+    required: true
+  python-package:
+    description: Python package that holds package_info.py
+    required: true
+  has-src-dir:
+    description: Whether the package lives under src/ (true or false)
+    required: false
+    default: "false"
+  freeze-source-branch:
+    description: Branch the freeze is dispatched from and the bump PR targets
+    required: true
+  packaging:
+    description: "Packaging tool (supported: setuptools, hatch)"
+    required: false
+    default: setuptools
+  release-branch-prefix:
+    description: Prefix for the release branch name
+    required: false
+    default: ""
+  next-pre-release:
+    description: Pre-release tag for the next version bumped on the source branch
+    required: false
+    default: rc0
+  next-dev:
+    description: Dev tag for the next version bumped on the source branch
+    required: false
+    default: dev0
+outputs:
+  release-branch:
+    description: Release branch name, which is also the released version
+    value: ${{ steps.freeze.outputs.release-branch }}
+  cutoff:
+    description: Commit SHA the release branch points to
+    value: ${{ steps.freeze.outputs.cutoff }}
+  version:
+    description: Next version bumped on the source branch
+    value: ${{ steps.freeze.outputs.version }}
+  pull-request-number:
+    description: Number of the version bump PR; empty for a dry run
+    value: ${{ steps.freeze.outputs.pull-request-number }}
+  pull-request-url:
+    description: URL of the version bump PR; empty for a dry run
+    value: ${{ steps.freeze.outputs.pull-request-url }}
+  pull-request-operation:
+    description: created or updated; empty for a dry run
+    value: ${{ steps.freeze.outputs.pull-request-operation }}
+runs:
+  using: composite
+  steps:
+    - name: Request the code freeze
+      id: freeze
+      shell: bash
+      env:
+        OIDC_EXCHANGE_URL: ${{ inputs.url }}
+        RELEASE_TYPE: ${{ inputs.release-type }}
+        FREEZE_COMMIT: ${{ inputs.freeze-commit }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        LIBRARY_NAME: ${{ inputs.library-name }}
+        PYTHON_PACKAGE: ${{ inputs.python-package }}
+        HAS_SRC_DIR: ${{ inputs.has-src-dir }}
+        FREEZE_SOURCE_BRANCH: ${{ inputs.freeze-source-branch }}
+        PACKAGING: ${{ inputs.packaging }}
+        RELEASE_BRANCH_PREFIX: ${{ inputs.release-branch-prefix }}
+        NEXT_PRE_RELEASE: ${{ inputs.next-pre-release }}
+        NEXT_DEV: ${{ inputs.next-dev }}
+      run: python3 -I "$GITHUB_ACTION_PATH/release_writer.py"

@@ -9,8 +9,8 @@ summary and fails only when the service refused the request.
 
 A membership lookup changes nothing, so the client posts it again, each time with a fresh OIDC
 token, after a 502, 503 or 504 or a transport failure, three attempts in all. An NVSkills CI
-request may have been dispatched before such a failure, so it is posted again only when it never
-left the runner: the connection, TLS handshake or send failed.
+request is posted once, like today's dispatch: after any failure it may already have been
+dispatched, so the step fails instead.
 
 Actions logs are public. The log never names the service URL or host, and each OIDC token appears
 only in its own ``::add-mask::`` line.
@@ -32,7 +32,6 @@ from typing import NamedTuple
 
 AUDIENCE = "nvidia-nemo-oidc-exchange"
 SERVICE = "OIDC exchange service"
-ATTEMPTS = 3
 BACKOFF_SECONDS = (2, 4)
 OIDC_ATTEMPTS = 3
 OIDC_BACKOFF_SECONDS = (1, 2)
@@ -58,21 +57,22 @@ Reply = tuple[int, bytes]
 
 
 class Route(NamedTuple):
-    """One request route and the failures after which it is safe to post again.
+    """One request route and how often it is safe to post it.
 
     Attributes:
         path: The path appended to the service base URL.
-        retry_statuses: Replies after which the request is posted again.
-        retry_after_send: Whether a transport failure after the request was sent is retried.
+        attempts: How many times the request may be posted; 1 never posts it again.
+        retry_statuses: Replies after which the request is posted again, like a transport
+            failure, while attempts remain.
     """
 
     path: str
+    attempts: int
     retry_statuses: frozenset[int]
-    retry_after_send: bool
 
 
-SSO_MEMBER = Route("/github/sso-member", frozenset({502, 503, 504}), True)
-NVSKILLS_CI = Route("/github/nvskills-ci", frozenset(), False)
+SSO_MEMBER = Route("/github/sso-member", 3, frozenset({502, 503, 504}))
+NVSKILLS_CI = Route("/github/nvskills-ci", 1, frozenset())
 
 
 class ActionError(Exception):
@@ -107,9 +107,7 @@ def send(request: urllib.request.Request) -> Reply:
         The HTTP status and at most ``MAX_RESPONSE_BYTES`` of the body, for errors too.
 
     Raises:
-        urllib.error.URLError: The connection, TLS handshake or send failed, so the request
-            never reached the service.
-        OSError: The response timed out or the connection broke after the request was sent.
+        OSError: The connection, TLS handshake or socket timed out or failed.
         http.client.HTTPException: The server closed or garbled the response.
     """
     opener = urllib.request.build_opener(NoRedirect)
@@ -119,17 +117,6 @@ def send(request: urllib.request.Request) -> Reply:
     except urllib.error.HTTPError as error:
         with error:
             return error.code, error.read(MAX_RESPONSE_BYTES)
-
-
-def unsent(error: BaseException) -> bool:
-    """Report whether a transport failure happened before the request reached the service.
-
-    urllib wraps failures of the connect, TLS handshake and send phase in ``URLError``; a
-    failure while waiting for or reading the response is raised as is.
-    """
-    return isinstance(error, urllib.error.URLError) and not isinstance(
-        error, urllib.error.HTTPError
-    )
 
 
 def transport_name(error: BaseException) -> str:
@@ -283,7 +270,7 @@ def post(
     environ: Mapping[str, str],
     sleep: Callable[[float], None],
 ) -> Reply:
-    """Post the request with a fresh OIDC token, again only after a failure the route allows.
+    """Post the request with a fresh OIDC token, again only after a failure the route retries.
 
     Args:
         route: The route and its retry rules.
@@ -296,11 +283,11 @@ def post(
         The first reply that is not retried, or the last retried reply.
 
     Raises:
-        ActionError: No OIDC token was issued, or the request failed in transport and was not
-            or no longer retried.
+        ActionError: No OIDC token was issued, or the request failed in transport on its only
+            or last attempt.
     """
     last: Reply | BaseException | None = None
-    for attempt in range(1, ATTEMPTS + 1):
+    for attempt in range(1, route.attempts + 1):
         if attempt > 1:
             sleep(BACKOFF_SECONDS[attempt - 2])
         token = oidc_token(environ, sleep)
@@ -308,7 +295,7 @@ def post(
         try:
             last = send(service_request(url, body))
         except TRANSPORT_ERRORS as error:
-            if not (route.retry_after_send or unsent(error)):
+            if route.attempts == 1:
                 raise ActionError(
                     f"The {SERVICE} did not answer ({transport_name(error)}). The request "
                     "may have been carried out, so it is not sent again."
@@ -319,10 +306,13 @@ def post(
             if last[0] not in route.retry_statuses:
                 return last
             detail = reply_codes(*last)
-        say(f"::warning::{SERVICE} attempt {attempt}/{ATTEMPTS} failed: {detail}.")
+        say(
+            f"::warning::{SERVICE} attempt {attempt}/{route.attempts} failed: {detail}."
+        )
     if isinstance(last, BaseException):
         raise ActionError(
-            f"Could not reach the {SERVICE} after {ATTEMPTS} attempts ({transport_name(last)})."
+            f"Could not reach the {SERVICE} after {route.attempts} attempts "
+            f"({transport_name(last)})."
         )
     return last
 
@@ -336,10 +326,10 @@ def refusal(route: Route, status: int, raw: bytes) -> ActionError:
         raw: The reply body.
 
     Returns:
-        The error to print; for a request that is never retried, it says why after a 5xx.
+        The error to print; for a request that is posted once, it says why after a 5xx.
     """
     message = f"The {SERVICE} refused the request: {reply_codes(status, raw)}."
-    if not route.retry_after_send and status >= 500:
+    if route.attempts == 1 and status >= 500:
         message += " The request may have been carried out, so it is not sent again."
     return ActionError(message)
 

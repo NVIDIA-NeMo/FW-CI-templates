@@ -48,9 +48,8 @@ job printed. The action prints that text, writes it to the step summary and exit
   query or fragment.
 - `sso-member` posts again, with a fresh OIDC token, after a 502, 503 or 504 or a transport
   failure, 2 and then 4 seconds later: three attempts in all.
-- `nvskills-ci` may have dispatched before a 5xx or a broken response, so it fails at once. It
-  posts again, with a fresh OIDC token, only when the connection, TLS handshake or send failed
-  before the request reached the service.
+- `nvskills-ci` posts once, like today's dispatch. After any failure the request may already have
+  been dispatched, so a transport failure or any status other than 200 fails the step at once.
 - Fails on any other status, such as 400, 401, 403 or 413, with one `::error::` line that shows
   only the status, `error`, `reason` and `request_id`, each only when it is a plain code.
 - Prints the `nvskills-ci` text only when it is a few printable lines that hold no workflow

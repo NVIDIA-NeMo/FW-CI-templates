@@ -645,46 +645,68 @@ def test_nvskills_is_not_retried_after_a_broken_response(stub, tmp_path):
     assert_nothing_leaks(result.stdout, env)
 
 
-def test_nvskills_retries_a_request_that_never_left_the_runner(
+NOT_SENT_AGAIN = "The request may have been carried out, so it is not sent again."
+
+
+def test_nvskills_send_failure_after_delivery_is_not_retried(
     in_process, tmp_path, monkeypatch, capsys
 ):
-    """Post again, with a fresh token, when the connection failed before the request was sent."""
-    script(in_process, NVSKILLS_PATH, [answer("skipped", WATCHED_SKIP)])
+    """Fail after one delivery when the socket write fails once the service has the request."""
+    script(in_process, NVSKILLS_PATH, [answer("dispatched")] * 3)
     env = environment(in_process, tmp_path)
     real_send = CLIENT.send
-    failures = [urllib.error.URLError(ConnectionRefusedError())] * 2
 
-    def flaky_send(request):
-        """Fail the first two posts to the route before they are sent."""
-        if request.full_url.endswith("/nvskills-ci") and failures:
-            raise failures.pop()
-        return real_send(request)
+    def deliver_then_fail(request):
+        """Deliver a route request, then fail the way a late socket write failure does."""
+        reply = real_send(request)
+        if request.full_url.endswith("/nvskills-ci"):
+            raise urllib.error.URLError(BrokenPipeError())
+        return reply
 
-    monkeypatch.setattr(CLIENT, "send", flaky_send)
-    waits = []
-    assert CLIENT.nvskills_ci(env, sleep=waits.append) == 0
-    assert waits == [2, 4]
-    assert len(calls(in_process, OIDC_PATH)) == 3
-    assert sent_tokens(in_process, NVSKILLS_PATH) == [ID_TOKENS[2]]
+    monkeypatch.setattr(CLIENT, "send", deliver_then_fail)
+    assert CLIENT.main(["nvskills-ci"], env) == 1
+    assert len(calls(in_process, NVSKILLS_PATH)) == 1
+    assert len(calls(in_process, OIDC_PATH)) == 1
     out = capsys.readouterr().out
-    assert "attempt 1/3 failed: ConnectionRefusedError." in out
-    assert read(env["GITHUB_STEP_SUMMARY"]) == WATCHED_SKIP + "\n"
+    assert out == (
+        f"::add-mask::{ID_TOKENS[0]}\n"
+        "::error::The OIDC exchange service did not answer (BrokenPipeError). "
+        f"{NOT_SENT_AGAIN}\n"
+    )
+    assert read(env["GITHUB_STEP_SUMMARY"]) is None
+    assert_nothing_leaks(out, env)
 
 
-def test_nvskills_unreachable_service_gives_up(in_process, tmp_path, capsys):
-    """Stop after three attempts that never reached the service, naming only the error type."""
+def test_nvskills_connect_failure_is_one_attempt(stub, tmp_path):
+    """Make one attempt and fail when the service cannot be reached."""
+    stub.routes[OIDC_PATH] = oidc_replies()
+    env = environment(stub, tmp_path, OIDC_EXCHANGE_URL="https://127.0.0.1:1/stage")
+    result = run(env, "nvskills-ci")
+    assert result.returncode == 1
+    assert len(calls(stub, OIDC_PATH)) == 1
+    assert result.stdout == (
+        f"::add-mask::{ID_TOKENS[0]}\n"
+        "::error::The OIDC exchange service did not answer (ConnectionRefusedError). "
+        f"{NOT_SENT_AGAIN}\n"
+    )
+    assert read(env["GITHUB_STEP_SUMMARY"]) is None
+    assert_nothing_leaks(result.stdout, env)
+
+
+def test_membership_retries_a_connect_failure(in_process, tmp_path):
+    """Keep the idempotent lookup's three attempts when the service cannot be reached."""
     in_process.routes[OIDC_PATH] = oidc_replies()
     env = environment(
         in_process, tmp_path, OIDC_EXCHANGE_URL="https://127.0.0.1:1/stage"
     )
+    waits = []
     with pytest.raises(CLIENT.ActionError) as raised:
-        CLIENT.nvskills_ci(env, sleep=lambda _: None)
+        CLIENT.sso_member(env, sleep=waits.append)
     assert str(raised.value) == (
         "Could not reach the OIDC exchange service after 3 attempts (ConnectionRefusedError)."
     )
+    assert waits == [2, 4]
     assert len(calls(in_process, OIDC_PATH)) == 3
-    assert read(env["GITHUB_STEP_SUMMARY"]) is None
-    assert_nothing_leaks(capsys.readouterr().out, env)
 
 
 @pytest.mark.parametrize("route", [SSO_PATH, NVSKILLS_PATH])

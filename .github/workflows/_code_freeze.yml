@@ -14,7 +14,7 @@
 name: "Code freeze"
 
 # A live freeze writes the release branch and the version bump PR through the
-# organization's CI-Events release writer, which holds the release App key. The
+# organization's CI-Events release writer, which holds the release credential. The
 # request job sends the inputs, the repository settings and an OIDC token. The
 # writer only acts for a caller its policy names: the caller's freeze workflow
 # on its protected source branch, pinning this workflow by commit SHA, in the

@@ -261,8 +261,8 @@ python3 -m unittest discover -s .github/scripts -p 'test_fetch_pr_description.py
 
 `_code_freeze.yml` holds no release credential. Its request job asks the organization's
 CI-Events release writer, through the [release writer action](.github/actions/release-writer/README.md),
-to create the release branch and open the version bump PR. The writer holds the release App
-key and acts only for a caller its policy names: the repository's freeze workflow on its
+to create the release branch and open the version bump PR. The writer holds the release
+credential and acts only for a caller its policy names: the repository's freeze workflow on its
 protected source branch, pinning `_code_freeze.yml` by commit SHA, in the named environment.
 
 - The calling job grants `contents: read` and `id-token: write` and passes the

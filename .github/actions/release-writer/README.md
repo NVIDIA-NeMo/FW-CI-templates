@@ -1,7 +1,7 @@
 # Release writer code freeze
 
 Asks the organization's CI-Events release writer to freeze a release for the current run. The
-writer holds the release App key, so no repository or environment secret does. It acts only for a
+writer holds the release credential, so no repository or environment secret does. It acts only for a
 caller its policy names: the repository's freeze workflow on its protected source branch, pinning
 `_code_freeze.yml` by commit SHA, dispatched by an allowed actor in the named environment.
 

@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+name: OIDC SSO membership
+description: Ask the organization's OIDC exchange service whether this run's requester is in the NVIDIA SSO roster
+inputs:
+  url:
+    description: Base URL of the OIDC exchange service, from the OIDC_EXCHANGE_URL secret; the action appends /github/sso-member
+    required: true
+outputs:
+  is_member:
+    description: true when the requester is in the NVIDIA SSO roster or is a trusted automation account, otherwise false
+    value: ${{ steps.lookup.outputs.is_member }}
+runs:
+  using: composite
+  steps:
+    - name: Look up NVIDIA SSO membership
+      id: lookup
+      shell: bash
+      env:
+        OIDC_EXCHANGE_URL: ${{ inputs.url }}
+      run: python3 -I "$GITHUB_ACTION_PATH/../oidc_request.py" sso-member

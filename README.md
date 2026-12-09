@@ -314,6 +314,48 @@ token and revokes it when the job ends. A caller that moves to this revision mus
 The exchanged token wins when both credentials are passed. `ROSTER_TOKEN` (or the existing
 fallback secret) remains the roster credential.
 
+## Pre-flight SSO membership
+
+With `default_runner_prefix` set, `_cicd_preflight.yml` selects the runner, test data path and
+registry by NVIDIA SSO membership. It asks the organization's OIDC exchange service through
+[OIDC request](.github/actions/oidc-request/README.md) and keeps the `is_member` output. The
+requester is the pull request author on a `pull-request/<n>` mirror, otherwise the actor. A
+caller that moves to this revision must:
+
+- pin the workflow by full commit SHA;
+- grant `id-token: write` to the calling job;
+- pass the `OIDC_EXCHANGE_URL` secret instead of `NVIDIA_MANAGEMENT_ORG_PAT`, which this workflow
+  no longer accepts.
+
+```yaml
+pre-flight:
+  permissions:
+    contents: read
+    id-token: write
+    pull-requests: read
+  uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@<full commit SHA>
+  with:
+    default_runner_prefix: ${{ vars.DEFAULT_RUNNER_PREFIX }}
+    non_nvidia_runner_prefix: ${{ vars.NON_NVIDIA_RUNNER_PREFIX }}
+  secrets:
+    OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
+```
+
+The `sso_users_filename` input is still accepted and unused.
+
+## NVSkills CI requests
+
+`_nvskills_request.yml` requests NVSkills CI on a `/nvskills-ci` comment or a signature push. Its
+job `request` has the same condition and concurrency group as the NVSkills `team-request.yml`.
+The organization's OIDC exchange service holds the dispatch credential, replays that workflow's
+checks and dispatches NVSkills CI. The job prints the service's summary, writes it to the step
+summary and fails only when the request was refused.
+
+The calling workflow keeps its path and triggers and its job `request`, so the checks stay
+`request / request` and `request`. Its job grants `contents: read` and `id-token: write`, pins
+the workflow by full commit SHA and passes the `OIDC_EXCHANGE_URL` secret instead of
+`NVSKILLS_CI_DISPATCH_TOKEN`. See the example caller at the top of the workflow.
+
 ## CI failure notifications
 
 Use [Notify CI failure](.github/actions/notify-ci-failure/README.md) in a final

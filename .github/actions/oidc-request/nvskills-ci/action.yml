@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+name: OIDC NVSkills CI request
+description: Ask the organization's OIDC exchange service to request NVSkills CI for this run's pull request
+inputs:
+  url:
+    description: Base URL of the OIDC exchange service, from the OIDC_EXCHANGE_URL secret; the action appends /github/nvskills-ci
+    required: true
+  issue-number:
+    description: Pull request number of a /nvskills-ci comment run; empty for a push run
+    required: false
+    default: ""
+  comment-id:
+    description: Comment ID of a /nvskills-ci comment run; empty for a push run
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Request NVSkills CI
+      shell: bash
+      env:
+        OIDC_EXCHANGE_URL: ${{ inputs.url }}
+        ISSUE_NUMBER: ${{ inputs.issue-number }}
+        COMMENT_ID: ${{ inputs.comment-id }}
+      run: python3 -I "$GITHUB_ACTION_PATH/../oidc_request.py" nvskills-ci

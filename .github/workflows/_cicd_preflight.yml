@@ -11,6 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# With `default_runner_prefix` set, the job asks the organization's OIDC
+# exchange service whether the requester is in the NVIDIA SSO roster: the pull
+# request author on a `pull-request/<n>` mirror, otherwise the actor. A caller
+# that sets it must pin this workflow by full commit SHA, grant
+# `id-token: write` to the calling job and pass the OIDC_EXCHANGE_URL secret.
 on:
   workflow_call:
     inputs:
@@ -49,7 +55,7 @@ on:
         required: false
         type: string
       sso_users_filename:
-        description: "Filename of SSO users JSON"
+        description: "Unused; the OIDC exchange service reads the users_sso.json roster"
         required: false
         default: "users_sso.json"
         type: string
@@ -85,7 +91,8 @@ on:
         description: "The registry to use"
         value: ${{ jobs.pre-flight.outputs.registry }}
     secrets:
-      NVIDIA_MANAGEMENT_ORG_PAT:
+      OIDC_EXCHANGE_URL:
+        description: "Base URL of the organization's OIDC exchange service; required with default_runner_prefix"
         required: false
 jobs:
   pre-flight:
@@ -210,12 +217,10 @@ jobs:
 
       - name: Check NVIDIA SSO membership
         id: check-sso
-        uses: ./ci-templates/.github/actions/check-nvidia-sso
+        uses: ./ci-templates/.github/actions/oidc-request/sso-member
         if: ${{ inputs.default_runner_prefix != '' }}
         with:
-          username: ${{ fromJSON(steps.get-pr-info.outputs.pr-info || '{}').user.login || github.actor }}
-          github_token: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
-          sso_users_filename: ${{ inputs.sso_users_filename }}
+          url: ${{ secrets.OIDC_EXCHANGE_URL }}
 
       - name: Select runner and test data path
         id: select_runner

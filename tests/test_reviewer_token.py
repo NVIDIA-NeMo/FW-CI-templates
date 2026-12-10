@@ -347,7 +347,7 @@ def test_membership_team_expansion_uses_a_revoked_exchanged_token():
     expand = jobs["expand-codeowners-teams"]
     assert expand["needs"] == "extract-codeowners-users"
     assert expand["permissions"] == {"id-token": "write"}
-    credential, mint, lookup, revoke = expand["steps"]
+    credential, mint, lookup, revoke, _roster_source, _roster = expand["steps"]
     assert credential["if"] == "needs.extract-codeowners-users.outputs.teams != '[]'"
     assert credential["env"] == {
         "EXCHANGE_URL": "${{ secrets.OIDC_EXCHANGE_URL }}",

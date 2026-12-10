@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+name: OIDC SSO membership of logins
+description: Ask the organization's OIDC exchange service which of the given logins are NVIDIA-NeMo org members by the NVIDIA SSO roster
+inputs:
+  url:
+    description: Base URL of the OIDC exchange service, from the OIDC_EXCHANGE_URL secret; the action appends /github/sso-member
+    required: true
+  logins:
+    description: Non-empty JSON array of the GitHub logins to look up
+    required: true
+outputs:
+  members:
+    description: JSON object that maps each login to true or false, as check-nvidia-sso sets is_org_member for it
+    value: ${{ steps.lookup.outputs.members }}
+runs:
+  using: composite
+  steps:
+    - name: Look up NVIDIA SSO membership
+      id: lookup
+      shell: bash
+      env:
+        OIDC_EXCHANGE_URL: ${{ inputs.url }}
+        LOGINS: ${{ inputs.logins }}
+      run: python3 -I "$GITHUB_ACTION_PATH/../oidc_request.py" sso-logins

@@ -9,6 +9,7 @@ commit SHA.
 | Action | Route | Used by |
 | --- | --- | --- |
 | `oidc-request/sso-member` | `/github/sso-member` | `_cicd_preflight.yml` |
+| `oidc-request/sso-logins` | `/github/sso-member` | `_validate_codeowners_membership.yml` |
 | `oidc-request/nvskills-ci` | `/github/nvskills-ci` | `_nvskills_request.yml` |
 
 Use the workflows rather than the actions. Their callers pin them by full commit SHA, grant
@@ -28,6 +29,23 @@ The service picks the requester from the OIDC token: the pull request author on 
 `pull-request/<n>` mirror, otherwise the actor. When it cannot read the roster, it answers 503 and
 the step fails.
 
+## `sso-logins`
+
+| Input | Description |
+| --- | --- |
+| `url` | Base URL of the exchange service. Pass the `OIDC_EXCHANGE_URL` secret. |
+| `logins` | Non-empty JSON array of the GitHub logins to look up. |
+
+| Output | Description |
+| --- | --- |
+| `members` | JSON object that maps each login to `true` or `false`, in request order. |
+
+The service answers each login as `check-nvidia-sso` sets `is_org_member`: `true` for a trusted
+automation account or a roster login with an `NVIDIA:Member` or `NVIDIA-NeMo:Member` role,
+otherwise `false`. The match is exact and case-sensitive. It answers only callers its policy
+enrolls for this form. The step fails unless the answer holds exactly the requested logins, each
+with a JSON boolean. The log names neither a login nor an answer.
+
 ## `nvskills-ci`
 
 | Input | Description |
@@ -43,11 +61,11 @@ job printed. The action prints that text, writes it to the step summary and exit
 
 - Requests the OIDC token for the fixed audience `nvidia-nemo-oidc-exchange`. Without
   `id-token: write` the step fails and names the missing permission.
-- Posts one JSON object with `id_token` (and, for a comment run, `issue_number` and `comment_id`
-  as integers) with one explicit `Content-Length`. The URL must be https without credentials,
-  query or fragment.
-- `sso-member` posts again, with a fresh OIDC token, after a 502, 503 or 504 or a transport
-  failure, 2 and then 4 seconds later: three attempts in all.
+- Posts one JSON object with `id_token` (and, for `sso-logins`, the distinct `logins` as an
+  array; for a comment run, `issue_number` and `comment_id` as integers) with one explicit
+  `Content-Length`. The URL must be https without credentials, query or fragment.
+- `sso-member` and `sso-logins` post again, with a fresh OIDC token, after a 502, 503 or 504 or a
+  transport failure, 2 and then 4 seconds later: three attempts in all.
 - `nvskills-ci` posts once, like today's dispatch. After any failure the request may already have
   been dispatched, so a transport failure or any status other than 200 fails the step at once.
 - Fails on any other status, such as 400, 401, 403 or 413, with one `::error::` line that shows

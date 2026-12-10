@@ -207,54 +207,13 @@ of public repositories.
 
 ## Guardwords checks
 
-The reusable `_guardwords_check.yml` workflow scans added diff lines and optionally
-fetches the PR description using its `pr-number` input. For catalog access, pass
-a read-only deploy key registered on `NVIDIA-NeMo/Guardwords` as the
-`GUARDWORDS_DEPLOY_KEY` secret. Callers using GitHub App authentication can
-supply the `bot-app-id` input and `BOT_KEY` secret. The deploy key takes
-precedence when both are supplied.
-
-Pass the PR number from the same verified metadata used to validate the mirror
-commit. For mirror-push callers, expose the number from the PR metadata job:
-
-```yaml
-outputs:
-  pr-number: ${{ fromJSON(steps.pr.outputs.pr-info).number }}
-```
-
-Then add this input to the reusable workflow call alongside its existing inputs:
-
-```yaml
-pr-number: ${{ fromJSON(needs.pr_info.outputs.pr-number) }}
-```
-
-Callers of this workflow revision must allow these read-only token permissions:
-
-```yaml
-permissions:
-  contents: read
-  pull-requests: read
-```
-
-The workflow fetches the description directly into a temporary file in the runner.
-It verifies the PR number, base repository, and head SHA before writing the body,
-and fails with a generic message if the fetch or verification fails. Raw description
-text is never a workflow input, step environment value, output, or printed message.
-Description matches report only `PR description:<line>`. The entire fetched body is
-scanned, including Markdown and code blocks.
-
-Omitting `pr-number` (or passing zero) preserves diff-only checking and makes no PR
-API request. This does not change the local pre-commit hook, which scans staged
-additions and skips when the private catalog is unavailable.
-
-A description edit does not trigger a mirror-push workflow by itself. Rerun the
-caller to fetch and check the current description.
+The `guardwords-check` pre-commit hook scans staged additions and skips when the
+private catalog is unavailable.
 
 Validate locally with:
 
 ```sh
 python3 -m unittest discover -s .github/scripts -p 'test_guardwords.py'
-python3 -m unittest discover -s .github/scripts -p 'test_fetch_pr_description.py'
 ```
 
 ## Code freeze

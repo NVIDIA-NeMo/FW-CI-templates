@@ -43,10 +43,8 @@ jobs:
           python-version: "3.13"
       - name: Install test dependency
         run: python3 -I -m pip install --quiet --disable-pip-version-check --no-input "PyYAML==6.0.2"
-      - name: Run scanner and fetch tests
-        run: |
-          python3 -I -m unittest discover -s .github/scripts -p "test_guardwords.py"
-          python3 -I -m unittest discover -s .github/scripts -p "test_fetch_pr_description.py"
+      - name: Run scanner tests
+        run: python3 -I -m unittest discover -s .github/scripts -p "test_guardwords.py"
 
   code-freeze-tests:
     name: Code freeze tests

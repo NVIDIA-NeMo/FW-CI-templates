@@ -35,6 +35,9 @@ ID_TOKENS = tuple(
 REQUEST_ID = "4f1c2a9e0b7d4e8f9a1b2c3d4e5f6a7b"
 OIDC_PATH = "/oidc/idtoken"
 SSO_PATH = "/stage/github/sso-member"
+LOGINS = ["alice", "Bob", "svcnvidia-nemo-ci"]
+MEMBERS = {"alice": True, "Bob": False, "svcnvidia-nemo-ci": True}
+MEMBERS_OUTPUT = 'members={"alice":true,"Bob":false,"svcnvidia-nemo-ci":true}\n'
 NVSKILLS_PATH = "/stage/github/nvskills-ci"
 DROP = "drop"
 WATCHED_SKIP = (
@@ -195,6 +198,11 @@ def member(value=True, **fields):
     return (200, {"is_member": value, "request_id": REQUEST_ID, **fields})
 
 
+def members(answers=MEMBERS, **fields):
+    """Build the membership route's 200 reply to the logins form."""
+    return (200, {"members": answers, "request_id": REQUEST_ID, **fields})
+
+
 def answer(state, summary=""):
     """Build the NVSkills route's 200 reply."""
     return (200, {"state": state, "summary": summary, "request_id": REQUEST_ID})
@@ -208,6 +216,7 @@ def environment(stub, tmp_path, **overrides):
         "ACTIONS_ID_TOKEN_REQUEST_URL": f"{stub.base}{OIDC_PATH}?api-version=2.0",
         "ACTIONS_ID_TOKEN_REQUEST_TOKEN": REQUEST_TOKEN,
         "OIDC_EXCHANGE_URL": f"{stub.base}/stage",
+        "LOGINS": json.dumps(LOGINS),
         "GITHUB_OUTPUT": str(tmp_path / "output"),
         "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
     }
@@ -344,7 +353,12 @@ def test_membership_without_a_boolean_fails(stub, tmp_path, value):
     ],
 )
 @pytest.mark.parametrize(
-    ("command", "path"), [("sso-member", SSO_PATH), ("nvskills-ci", NVSKILLS_PATH)]
+    ("command", "path"),
+    [
+        ("sso-member", SSO_PATH),
+        ("sso-logins", SSO_PATH),
+        ("nvskills-ci", NVSKILLS_PATH),
+    ],
 )
 def test_refusals_fail_once_with_their_codes(
     stub, tmp_path, command, path, status, body, printed
@@ -464,6 +478,173 @@ def test_untrusted_certificate_is_refused(in_process, tmp_path, monkeypatch):
     ):
         CLIENT.sso_member(env, sleep=lambda _: None)
     assert calls(in_process, SSO_PATH) == []
+
+
+def test_logins_lookup_sends_the_logins_and_publishes_members(stub, tmp_path):
+    """Post the OIDC token with the logins and publish one boolean per login, naming none."""
+    script(stub, SSO_PATH, [members()])
+    env = environment(stub, tmp_path)
+    result = run(env, "sso-logins")
+    assert result.returncode == 0, result.stdout
+    assert result.stderr == ""
+    assert read(env["GITHUB_OUTPUT"]) == MEMBERS_OUTPUT
+    assert read(env["GITHUB_STEP_SUMMARY"]) is None
+    assert result.stdout == (
+        f"::add-mask::{ID_TOKENS[0]}\n"
+        f"NVIDIA SSO membership: answered for 3 logins (request_id={REQUEST_ID}).\n"
+    )
+    (oidc,) = calls(stub, OIDC_PATH)
+    assert oidc.query["audience"] == ["nvidia-nemo-oidc-exchange"]
+    assert oidc.headers["Authorization"] == f"Bearer {REQUEST_TOKEN}"
+    (posted,) = calls(stub, SSO_PATH)
+    assert posted.method == "POST"
+    assert json.loads(posted.body) == {"id_token": ID_TOKENS[0], "logins": LOGINS}
+    assert posted.headers["Content-Type"] == "application/json"
+    assert posted.headers["Content-Length"] == str(len(posted.body))
+    assert posted.headers.get("Transfer-Encoding") is None
+    assert not any(login in result.stdout for login in LOGINS)
+    assert_nothing_leaks(result.stdout, env)
+
+
+def test_logins_are_sent_once_and_answers_kept_in_request_order(stub, tmp_path):
+    """Send each login once and publish the answers in the order the logins were given."""
+    script(stub, SSO_PATH, [members(dict(reversed(MEMBERS.items())))])
+    env = environment(stub, tmp_path, LOGINS=json.dumps([*LOGINS, "alice"]))
+    result = run(env, "sso-logins")
+    assert result.returncode == 0, result.stdout
+    (posted,) = calls(stub, SSO_PATH)
+    assert json.loads(posted.body)["logins"] == LOGINS
+    assert read(env["GITHUB_OUTPUT"]) == MEMBERS_OUTPUT
+
+
+@pytest.mark.parametrize(
+    "logins",
+    [
+        None,
+        "",
+        "not json",
+        "{}",
+        "[]",
+        '"alice"',
+        "[1]",
+        '[""]',
+        '[["alice"]]',
+        '["alice", null]',
+        '["a\\nb"]',
+        '["a\\tb"]',
+    ],
+)
+def test_logins_must_be_a_json_array_of_logins(stub, tmp_path, logins):
+    """Post nothing unless the input names at least one login, each a printable string."""
+    env = environment(stub, tmp_path, LOGINS=logins)
+    result = run(env, "sso-logins")
+    assert result.returncode == 1
+    assert result.stdout == (
+        "::error::logins must be a non-empty JSON array of GitHub logins.\n"
+    )
+    assert stub.requests == []
+    assert read(env["GITHUB_OUTPUT"]) is None
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        "missing",
+        None,
+        [["alice", True], ["Bob", False], ["svcnvidia-nemo-ci", True]],
+        {"alice": True, "Bob": False},
+        {**MEMBERS, "mallory": True},
+        {"alice": True, "bob": False, "svcnvidia-nemo-ci": True},
+        {**MEMBERS, "Bob": "false"},
+        {**MEMBERS, "Bob": 0},
+        {**MEMBERS, "Bob": None},
+    ],
+)
+def test_logins_answer_needs_one_boolean_per_login(stub, tmp_path, answers):
+    """Publish nothing unless the answer holds exactly the requested logins, each a boolean."""
+    reply = (
+        (200, {"is_member": True, "request_id": REQUEST_ID})
+        if answers == "missing"
+        else members(answers)
+    )
+    script(stub, SSO_PATH, [reply])
+    env = environment(stub, tmp_path)
+    result = run(env, "sso-logins")
+    assert result.returncode == 1
+    assert read(env["GITHUB_OUTPUT"]) is None
+    assert result.stdout.endswith(
+        "::error::The OIDC exchange service answered no membership boolean for each "
+        f"login (request_id={REQUEST_ID}).\n"
+    )
+    assert not any(login in result.stdout for login in LOGINS)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"members":{"alice":true,"Bob":false,"svcnvidia-nemo-ci":true,"Bob":true}}',
+        b'{"members":{"alice":true,"Bob":true,"svcnvidia-nemo-ci":true},'
+        b'"members":{"alice":true,"Bob":false,"svcnvidia-nemo-ci":true}}',
+        b"[true, false, true]",
+        b"<html>ok</html>",
+    ],
+)
+def test_ambiguous_logins_answer_fails(stub, tmp_path, raw):
+    """Refuse a repeated key, which plain JSON decoding would resolve to its last value."""
+    script(stub, SSO_PATH, [(200, raw)])
+    env = environment(stub, tmp_path)
+    result = run(env, "sso-logins")
+    assert result.returncode == 1
+    assert read(env["GITHUB_OUTPUT"]) is None
+    assert result.stdout.endswith(
+        "::error::The OIDC exchange service answered no membership boolean for each "
+        "login (request_id=<invalid>).\n"
+    )
+
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_logins_lookup_retries_with_a_fresh_token(in_process, tmp_path, capsys, status):
+    """Post the idempotent lookup again after a gateway error, each time with a new token."""
+    unavailable = (status, {"error": "unavailable", "request_id": REQUEST_ID})
+    script(in_process, SSO_PATH, [unavailable, unavailable, members()])
+    env = environment(in_process, tmp_path)
+    waits = []
+    assert CLIENT.sso_logins(env, sleep=waits.append) == 0
+    assert waits == [2, 4]
+    assert sent_tokens(in_process, SSO_PATH) == list(ID_TOKENS[:3])
+    posted = [json.loads(request.body) for request in calls(in_process, SSO_PATH)]
+    assert [body["logins"] for body in posted] == [LOGINS] * 3
+    assert read(env["GITHUB_OUTPUT"]) == MEMBERS_OUTPUT
+    out = capsys.readouterr().out
+    assert out.count("::warning::OIDC exchange service attempt") == 2
+    assert_nothing_leaks(out, env)
+
+
+@pytest.mark.parametrize(
+    ("replies", "message"),
+    [
+        (
+            [(503, {"error": "unavailable", "request_id": REQUEST_ID})] * 3,
+            "The OIDC exchange service refused the request: HTTP 503 error=unavailable "
+            f"request_id={REQUEST_ID}.",
+        ),
+        (
+            [DROP] * 3,
+            "Could not reach the OIDC exchange service after 3 attempts "
+            "(RemoteDisconnected).",
+        ),
+    ],
+)
+def test_logins_lookup_fails_after_three_attempts(
+    in_process, tmp_path, capsys, replies, message
+):
+    """Fail the step, and publish nothing, when the service never answers."""
+    script(in_process, SSO_PATH, replies)
+    env = environment(in_process, tmp_path)
+    assert CLIENT.main(["sso-logins"], env) == 1
+    assert len(calls(in_process, SSO_PATH)) == 3
+    assert read(env["GITHUB_OUTPUT"]) is None
+    assert capsys.readouterr().out.endswith(f"::error::{message}\n")
 
 
 @pytest.mark.parametrize(
@@ -709,12 +890,19 @@ def test_membership_retries_a_connect_failure(in_process, tmp_path):
     assert len(calls(in_process, OIDC_PATH)) == 3
 
 
-@pytest.mark.parametrize("route", [SSO_PATH, NVSKILLS_PATH])
-def test_redirects_are_not_followed(stub, tmp_path, route):
+@pytest.mark.parametrize(
+    ("command", "route"),
+    [
+        ("sso-member", SSO_PATH),
+        ("sso-logins", SSO_PATH),
+        ("nvskills-ci", NVSKILLS_PATH),
+    ],
+)
+def test_redirects_are_not_followed(stub, tmp_path, command, route):
     """Never send the OIDC token on to a Location header."""
     script(stub, route, [(302, b"", {"Location": f"{stub.base}/elsewhere"})])
     env = environment(stub, tmp_path)
-    result = run(env, route.rsplit("/", 1)[1])
+    result = run(env, command)
     assert result.returncode == 1
     assert "HTTP 302" in result.stdout
     assert calls(stub, "/elsewhere") == []
@@ -723,7 +911,7 @@ def test_redirects_are_not_followed(stub, tmp_path, route):
 @pytest.mark.parametrize(
     "missing", ["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
 )
-@pytest.mark.parametrize("command", ["sso-member", "nvskills-ci"])
+@pytest.mark.parametrize("command", ["sso-member", "sso-logins", "nvskills-ci"])
 def test_missing_id_token_permission_is_explained(stub, tmp_path, missing, command):
     """Name the missing id-token permission instead of failing obscurely."""
     env = environment(stub, tmp_path, **{missing: None})
@@ -787,7 +975,7 @@ def test_unknown_command_prints_usage(capsys):
     """Refuse a command the client does not know."""
     assert CLIENT.main(["mint"], {}) == 1
     assert capsys.readouterr().out == (
-        "::error::Usage: oidc_request.py sso-member|nvskills-ci\n"
+        "::error::Usage: oidc_request.py sso-member|sso-logins|nvskills-ci\n"
     )
 
 
@@ -849,6 +1037,22 @@ def test_action_manifests_pass_inputs_as_data():
     assert step["env"] == {"OIDC_EXCHANGE_URL": "${{ inputs.url }}"}
     assert (
         step["run"] == 'python3 -I "$GITHUB_ACTION_PATH/../oidc_request.py" sso-member'
+    )
+    logins = manifest(ACTION / "sso-logins/action.yml")
+    assert {name: spec.get("required") for name, spec in logins["inputs"].items()} == {
+        "url": "true",
+        "logins": "true",
+    }
+    assert (
+        logins["outputs"]["members"]["value"] == "${{ steps.lookup.outputs.members }}"
+    )
+    (step,) = logins["runs"]["steps"]
+    assert step["env"] == {
+        "OIDC_EXCHANGE_URL": "${{ inputs.url }}",
+        "LOGINS": "${{ inputs.logins }}",
+    }
+    assert (
+        step["run"] == 'python3 -I "$GITHUB_ACTION_PATH/../oidc_request.py" sso-logins'
     )
     nvskills = manifest(ACTION / "nvskills-ci/action.yml")
     assert {
@@ -956,7 +1160,7 @@ def test_public_surfaces_name_no_internal_systems():
     The terms are assembled from fragments so this file does not carry them itself.
     """
     surfaces = dict(public_texts())
-    assert len(surfaces) == 8
+    assert len(surfaces) == 9
     hits = [
         (name, term)
         for name, text in surfaces.items()

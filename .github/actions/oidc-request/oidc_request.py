@@ -3,9 +3,11 @@
 """Send this job's GitHub Actions OIDC token to a request route of the OIDC exchange service.
 
 ``sso-member`` asks whether the run's requester is in the NVIDIA SSO roster and writes the
-``is_member`` step output as ``true`` or ``false``. ``nvskills-ci`` asks the service to request
-NVSkills CI for the run's pull request. It prints the service's summary, writes it to the step
-summary and fails only when the service refused the request.
+``is_member`` step output as ``true`` or ``false``. ``sso-logins`` asks the same route about a list
+of logins and writes the ``members`` step output, a JSON object that maps each login to ``true``
+or ``false``. ``nvskills-ci`` asks the service to request NVSkills CI for the run's pull request.
+It prints the service's summary, writes it to the step summary and fails only when the service
+refused the request.
 
 A membership lookup changes nothing, so the client posts it again, each time with a fresh OIDC
 token, after a 502, 503 or 504 or a transport failure, three attempts in all. An NVSkills CI
@@ -13,7 +15,7 @@ request is posted once, like today's dispatch: after any failure it may already 
 dispatched, so the step fails instead.
 
 Actions logs are public. The log never names the service URL or host, and each OIDC token appears
-only in its own ``::add-mask::`` line.
+only in its own ``::add-mask::`` line. ``sso-logins`` never prints a login or an answer.
 """
 
 from __future__ import annotations
@@ -131,6 +133,27 @@ def json_object(raw: bytes) -> dict:
     """Decode a JSON object, or return an empty one for any other body."""
     try:
         document = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return {}
+    return document if isinstance(document, dict) else {}
+
+
+def unique_pairs(pairs: list[tuple[str, object]]) -> dict:
+    """Build a JSON object, refusing a repeated key, whose earlier values JSON would drop.
+
+    Raises:
+        ValueError: A key appears more than once.
+    """
+    keys = [key for key, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("repeated JSON key")
+    return dict(pairs)
+
+
+def unique_json_object(raw: bytes) -> dict:
+    """Decode a JSON object without repeated keys, or return an empty one for any other body."""
+    try:
+        document = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs)
     except (UnicodeDecodeError, ValueError, RecursionError):
         return {}
     return document if isinstance(document, dict) else {}
@@ -266,7 +289,7 @@ def service_request(url: str, body: bytes) -> urllib.request.Request:
 def post(
     route: Route,
     url: str,
-    fields: Mapping[str, int],
+    fields: Mapping[str, object],
     environ: Mapping[str, str],
     sleep: Callable[[float], None],
 ) -> Reply:
@@ -374,6 +397,92 @@ def sso_member(
     return 0
 
 
+def requested_logins(raw: str) -> list[str]:
+    """Parse the ``LOGINS`` input, keeping the first occurrence of each login.
+
+    Args:
+        raw: A JSON array of GitHub logins.
+
+    Returns:
+        The distinct logins in input order.
+
+    Raises:
+        ActionError: The input is not a non-empty JSON array of non-empty, printable strings.
+    """
+    try:
+        logins = json.loads(raw)
+    except (ValueError, RecursionError):
+        logins = None
+    if (
+        not isinstance(logins, list)
+        or not logins
+        or not all(isinstance(login, str) and login.isprintable() for login in logins)
+        or not all(logins)
+    ):
+        raise ActionError("logins must be a non-empty JSON array of GitHub logins.")
+    return list(dict.fromkeys(logins))
+
+
+def answered_members(members: object, logins: list[str]) -> dict[str, bool] | None:
+    """Return one answer per requested login, in request order, or ``None`` for any other shape.
+
+    Args:
+        members: The reply's ``members`` value.
+        logins: The requested logins.
+
+    Returns:
+        Each login mapped to its JSON boolean, when ``members`` is an object with exactly the
+        requested logins as keys and a boolean for each.
+    """
+    if (
+        not isinstance(members, dict)
+        or set(members) != set(logins)
+        or not all(isinstance(value, bool) for value in members.values())
+    ):
+        return None
+    return {login: members[login] for login in logins}
+
+
+def sso_logins(
+    environ: Mapping[str, str], sleep: Callable[[float], None] = time.sleep
+) -> int:
+    """Look up the NVIDIA SSO membership of each given login and write ``members``.
+
+    The lookup retries like ``sso-member``. The log names neither a login nor an answer.
+
+    Args:
+        environ: The step environment.
+        sleep: Waits between attempts.
+
+    Returns:
+        The exit code, 0.
+
+    Raises:
+        ActionError: The input is invalid, the service refused, or it answered no boolean for
+            some login.
+    """
+    url = service_url(environ.get("OIDC_EXCHANGE_URL", ""), SSO_MEMBER.path)
+    output_path = required(environ, "GITHUB_OUTPUT")
+    logins = requested_logins(environ.get("LOGINS", ""))
+    status, raw = post(SSO_MEMBER, url, {"logins": logins}, environ, sleep)
+    if status != 200:
+        raise refusal(SSO_MEMBER, status, raw)
+    body = unique_json_object(raw)
+    request_id = code(body.get("request_id"))
+    members = answered_members(body.get("members"), logins)
+    if members is None:
+        raise ActionError(
+            f"The {SERVICE} answered no membership boolean for each login "
+            f"(request_id={request_id})."
+        )
+    write_outputs(output_path, {"members": json.dumps(members, separators=(",", ":"))})
+    say(
+        f"NVIDIA SSO membership: answered for {len(members)} logins "
+        f"(request_id={request_id})."
+    )
+    return 0
+
+
 def nvskills_fields(environ: Mapping[str, str]) -> dict[str, int]:
     """Collect the pull request number and comment ID of a comment run as JSON integers.
 
@@ -457,6 +566,7 @@ def nvskills_ci(
 
 COMMANDS: dict[str, Callable[[Mapping[str, str]], int]] = {
     "sso-member": sso_member,
+    "sso-logins": sso_logins,
     "nvskills-ci": nvskills_ci,
 }
 
@@ -467,7 +577,7 @@ def main(argv: list[str], environ: Mapping[str, str]) -> int:
     A traceback could quote a URL or header, so unexpected errors print only their type.
 
     Args:
-        argv: The command, ``sso-member`` or ``nvskills-ci``.
+        argv: The command, ``sso-member``, ``sso-logins`` or ``nvskills-ci``.
         environ: The step environment.
 
     Returns:
@@ -476,7 +586,9 @@ def main(argv: list[str], environ: Mapping[str, str]) -> int:
     command = COMMANDS.get(argv[0] if argv else "")
     try:
         if command is None:
-            raise ActionError("Usage: oidc_request.py sso-member|nvskills-ci")
+            raise ActionError(
+                "Usage: oidc_request.py sso-member|sso-logins|nvskills-ci"
+            )
         return command(environ)
     except ActionError as error:
         say(f"::error::{escape(str(error))}")

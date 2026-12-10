@@ -49,15 +49,20 @@
 #       id-token: write
 #     secrets:
 #       OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
-#       ROSTER_TOKEN: ${{ secrets.ROSTER_TOKEN }}
 #       SLACK_TEAM_CHANNEL_WEBHOOK: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}
 
-# Team expansion uses a short-lived members:read token from the organization's
-# OIDC exchange service. The service issues it only to a caller its policy
-# names, running on the granted branch and events and pinning this workflow by
-# commit SHA. Every calling job must grant id-token: write. Callers without
-# OIDC_EXCHANGE_URL keep expanding teams with the existing fallback secret.
-# ROSTER_TOKEN remains the separate SSO credential.
+# With OIDC_EXCHANGE_URL, the organization's OIDC exchange service answers
+# both lookups, so the caller passes no PAT:
+# - Team expansion uses a short-lived members:read token from the service.
+# - The roster check sends every login it covers in one request, and the
+#   service answers each one as check-nvidia-sso sets is_org_member. Each
+#   validate-membership leg then fails, with the same message, exactly when
+#   it failed with the roster token.
+# The service answers only a caller its policy names, running on the granted
+# branch and events and pinning this workflow by commit SHA. Every calling job
+# must grant id-token: write. Callers without OIDC_EXCHANGE_URL keep both
+# lookups on the existing secrets: NVIDIA_MANAGEMENT_ORG_PAT expands teams, and
+# ROSTER_TOKEN (or NVIDIA_MANAGEMENT_ORG_PAT) reads the roster.
 on:
   workflow_call:
     inputs:
@@ -67,13 +72,13 @@ on:
         type: string
     secrets:
       OIDC_EXCHANGE_URL:
-        description: "Base URL of the organization's OIDC exchange service. Team expansion then uses an exchanged token; required when CODEOWNERS names teams and the existing fallback secret is absent."
+        description: "Base URL of the organization's OIDC exchange service. Team expansion then uses an exchanged token and the roster check asks the service; required when CODEOWNERS names teams and the existing fallback secret is absent."
         required: false
       NVIDIA_MANAGEMENT_ORG_PAT:
-        description: "Existing credential for callers that use one token for the roster and team lookup"
+        description: "Existing credential for callers without OIDC_EXCHANGE_URL that use one token for the roster and team lookup"
         required: false
       ROSTER_TOKEN:
-        description: "Token for the private SSO roster lookup"
+        description: "Token for the private SSO roster lookup; unused with OIDC_EXCHANGE_URL"
         required: false
       SLACK_TEAM_CHANNEL_WEBHOOK:
         description: "Slack webhook to alert on if any referenced user/team member fails the membership check. Optional: skips the alert (job still fails) if absent."
@@ -175,6 +180,8 @@ jobs:
       id-token: write
     outputs:
       usernames: ${{ steps.expand.outputs.usernames }}
+      roster_source: ${{ steps.roster-source.outputs.source }}
+      roster_members: ${{ steps.roster.outputs.members }}
     steps:
       - name: Select the team lookup credential
         id: credential
@@ -226,6 +233,25 @@ jobs:
         with:
           token: ${{ steps.membership-token.outputs.token }}
 
+      - name: Select the roster source
+        id: roster-source
+        env:
+          EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
+        run: |
+          if [[ -n "$EXCHANGE_URL" ]]; then
+            echo "source=exchange" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "source=token" | tee -a "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ask the OIDC exchange service for NVIDIA-NeMo org membership
+        id: roster
+        if: steps.roster-source.outputs.source == 'exchange' && steps.expand.outputs.usernames != '[]'
+        uses: $/.github/actions/oidc-request/sso-logins
+        with:
+          url: ${{ secrets.OIDC_EXCHANGE_URL }}
+          logins: ${{ steps.expand.outputs.usernames }}
+
   validate-membership:
     needs: expand-codeowners-teams
     if: needs.expand-codeowners-teams.outputs.usernames != '' && needs.expand-codeowners-teams.outputs.usernames != '[]'
@@ -236,6 +262,7 @@ jobs:
         username: ${{ fromJson(needs.expand-codeowners-teams.outputs.usernames) }}
     steps:
       - name: Checkout workflow helpers
+        if: needs.expand-codeowners-teams.outputs.roster_source != 'exchange'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: ${{ job.workflow_repository }}
@@ -245,13 +272,30 @@ jobs:
 
       - name: Check NVIDIA-NeMo org membership
         id: check-sso
+        if: needs.expand-codeowners-teams.outputs.roster_source != 'exchange'
         uses: ./ci-templates/.github/actions/check-nvidia-sso
         with:
           username: ${{ matrix.username }}
           github_token: ${{ secrets.ROSTER_TOKEN || secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
 
+      # jq rather than an expression index, which would ignore the login's case.
+      # A missing or non-boolean answer fails the leg.
+      - name: Read the NVIDIA-NeMo org membership answer
+        id: roster-answer
+        if: needs.expand-codeowners-teams.outputs.roster_source == 'exchange'
+        env:
+          MEMBERS: ${{ needs.expand-codeowners-teams.outputs.roster_members }}
+          USERNAME: ${{ matrix.username }}
+        run: |
+          set -euo pipefail
+          is_org_member=$(jq -nr --arg user "$USERNAME" --argjson members "$MEMBERS" '
+            if ($members | type) == "object" and ($members[$user] | type) == "boolean"
+            then $members[$user]
+            else error("no membership answer for this login") end')
+          echo "is_org_member=$is_org_member" | tee -a "$GITHUB_OUTPUT"
+
       - name: Fail if not an org member
-        if: steps.check-sso.outputs.is_org_member != 'true'
+        if: (steps.check-sso.outputs.is_org_member || steps.roster-answer.outputs.is_org_member) != 'true'
         env:
           USERNAME: ${{ matrix.username }}
         run: |

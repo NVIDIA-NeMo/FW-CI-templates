@@ -246,19 +246,36 @@ repository. The job needs `id-token: write`, and the service needs a grant for t
 workflow.
 
 `_validate_codeowners_membership.yml` expands CODEOWNERS teams with an exchanged `members: read`
-token and revokes it when the job ends. A caller that moves to this revision must:
+token and revokes it when the job ends. With `OIDC_EXCHANGE_URL` it also sends every login it
+checks to the service in one [OIDC request](.github/actions/oidc-request/README.md#sso-logins),
+which answers each login as `check-nvidia-sso` sets `is_org_member`. The same
+`validate-membership (<login>)` jobs fail with the same message, and the same Slack alert is
+sent. A caller that moves to this revision must:
 
 - pin the workflow by full commit SHA;
 - grant `id-token: write` to the calling job, next to `contents: read`. Without it GitHub
   rejects the nested job's permissions before any job starts, so the caller gets no run at all:
   `alert-on-failure` never runs and no Slack alert is sent;
-- pass the `OIDC_EXCHANGE_URL` secret, or keep passing the existing fallback secret for team
-  expansion until it moves to the exchange;
+- pass the `OIDC_EXCHANGE_URL` secret and drop `ROSTER_TOKEN` and `NVIDIA_MANAGEMENT_ORG_PAT`.
+  A caller that keeps passing only the PATs keeps today's lookups (see below);
 - drop `membership_app_id`, `protected-pr-app`, `MEMBERSHIP_APP_PRIVATE_KEY` and
   `PR_AUTOMATION_SIGNING_KEY`, which this workflow no longer accepts.
 
-The exchanged token wins when both credentials are passed. `ROSTER_TOKEN` (or the existing
-fallback secret) remains the roster credential.
+```yaml
+validate-codeowners-membership:
+  uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml@<full commit SHA>
+  permissions:
+    contents: read
+    id-token: write
+  secrets:
+    OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
+    SLACK_TEAM_CHANNEL_WEBHOOK: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}
+```
+
+With `OIDC_EXCHANGE_URL`, the service answers both lookups even when a PAT is also passed. A
+caller without it keeps both lookups on the existing secrets, unchanged:
+`NVIDIA_MANAGEMENT_ORG_PAT` expands teams, and `ROSTER_TOKEN` (or `NVIDIA_MANAGEMENT_ORG_PAT`)
+reads the roster.
 
 ## Pre-flight SSO membership
 

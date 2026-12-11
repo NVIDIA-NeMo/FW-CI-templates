@@ -52,8 +52,9 @@ Inputs are `needs-json` (the complete `toJSON(needs)` object), `webhook`, and
 the optional `mention-group-id`. Set `mention-group-id` to a Slack user group ID
 (for example `S0123ABCDEF`) to tag that group, such as an on-call rotation, in
 the alert; leave it empty to tag no one. Surrounding whitespace is ignored.
-Anything other than a group ID fails the step without sending, on any run, so a
-wrong value shows up before the first real failure.
+Anything other than a group ID fails the step without sending, whenever the
+step runs. The example job runs only after a failure, so there a wrong value
+shows up on the first failing run; check the ID when you set it.
 Only job IDs and results are included; `outputs` are ignored. Metadata and job
 IDs are plain text, so they cannot inject Slack mentions or links. Large
 summaries are bounded to Slack's limits, showing failures first. Invalid input

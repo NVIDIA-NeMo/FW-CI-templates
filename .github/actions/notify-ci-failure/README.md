@@ -46,7 +46,11 @@ the example. It sends per execution, not once per commit: reruns may alert again
 and the run link and summary identify the attempt. There is no automatic rerun
 or cross-run deduplication.
 
-Inputs are `needs-json` (the complete `toJSON(needs)` object) and `webhook`.
+Inputs are `needs-json` (the complete `toJSON(needs)` object), `webhook`, and
+the optional `mention-group-id`. Set `mention-group-id` to a Slack user group ID
+(for example `S0123ABCDEF`) to tag that group, such as an on-call rotation, in
+the alert; leave it empty to tag no one. Anything other than a group ID fails
+the step without sending.
 Only job IDs and results are included; `outputs` are ignored. Metadata and job
 IDs are plain text, so they cannot inject Slack mentions or links. Large
 summaries are bounded to Slack's limits, showing failures first. Invalid input

@@ -115,6 +115,26 @@ class FailureSummaryTests(unittest.TestCase):
                         '{"tests":{"result":"failure"}}', {**CONTEXT, key: value}
                     )
 
+    def test_mention_tags_only_a_slack_user_group_id(self):
+        needs = '{"tests":{"result":"failure"}}'
+        link = build_payload(needs, CONTEXT)["blocks"][-1]["text"]["text"]
+        self.assertNotIn("subteam", link)
+        tagged = build_payload(needs, {**CONTEXT, "MENTION_GROUP_ID": "S0123ABCDEF"})
+        self.assertEqual(
+            tagged["blocks"][-1]["text"]["text"],
+            f"cc <!subteam^S0123ABCDEF>\n{link}",
+        )
+        for value in (
+            "<!channel>",
+            "U0123ABCDEF",
+            "S0123ABCDEF> <!here",
+            "s0123abcdef",
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as error:
+                    build_payload(needs, {**CONTEXT, "MENTION_GROUP_ID": value})
+                self.assertNotIn(value, str(error.exception))
+
     def test_cli_emits_payload_or_nothing_and_rejects_invalid_json(self):
         for needs, expected in (
             ("{}", 0),

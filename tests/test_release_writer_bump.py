@@ -156,16 +156,20 @@ def test_live_bump_sends_the_settings_and_prints_todays_lines(stub, tmp_path):
     assert_nothing_leaks(result.stdout, env)
 
 
-def test_merge_landing_names_the_merge_commit(stub, tmp_path):
-    """Report a bump the writer landed with a merge commit."""
-    script(stub, [answer(bump=bump_with(landed="merge", landed_commit=LANDED))])
+@pytest.mark.parametrize(
+    ("landed", "described"),
+    [("merge", "merge commit"), ("up_to_date", "already up to date")],
+)
+def test_other_landings_name_how_the_bump_landed(stub, tmp_path, landed, described):
+    """Report a merge landing, or a branch that already held the bump commit."""
+    script(stub, [answer(bump=bump_with(landed=landed, landed_commit=LANDED))])
     env = environment(stub, tmp_path)
     result = bump(env)
     assert result.returncode == 0, result.stdout
     assert unmasked(result.stdout)[-1] == (
-        f"The version bump landed on main at {LANDED} (merge commit)."
+        f"The version bump landed on main at {LANDED} ({described})."
     )
-    assert outputs(env) == live_outputs(landed="merge", **{"landed-commit": LANDED})
+    assert outputs(env) == live_outputs(landed=landed, **{"landed-commit": LANDED})
 
 
 def test_reviewed_bump_leaves_the_pull_request_open(stub, tmp_path):

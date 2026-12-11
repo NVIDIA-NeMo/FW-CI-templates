@@ -60,6 +60,7 @@ def answer(**fields):
             "branch_result": "created",
             "pull_request": {"number": 4242, "url": PULL_URL, "operation": "created"},
         },
+        "after_freeze": [],
     }
     body.update(fields)
     return (200, body)
@@ -187,6 +188,21 @@ def test_refreeze_at_the_cutoff_updates_the_pull_request(stub, tmp_path):
     assert outputs(env) == live_outputs(**{"pull-request-operation": "updated"})
 
 
+def test_refreeze_that_moved_the_release_branch_says_so(stub, tmp_path):
+    """Print the moved line for a legacy refreeze that moved the release branch."""
+    script(stub, [answer(release_branch_result="moved")])
+    env = environment(stub, tmp_path)
+    result = run(env)
+    assert result.returncode == 0, result.stdout
+    assert unmasked(result.stdout) == [
+        f"The release writer completed the freeze (request_id={REQUEST_ID}).",
+        "version=r0.8.0",
+        "The existing release branch was moved to the verified cutoff.",
+        CREATED_LINE,
+    ]
+    assert outputs(env) == live_outputs()
+
+
 def test_dry_run_prints_the_release_branch_only(stub, tmp_path):
     """A dry run prints the computed branch and leaves the PR outputs empty."""
     script(stub, [planned()])
@@ -252,7 +268,7 @@ def plan_with(**fields):
         ({"plan": plan_with(next_version="0.9.0\r")}, "next_version"),
         ({"plan": plan_with(bump_branch="ci/bump 0.9.0")}, "bump_branch"),
         ({"plan": None}, "plan"),
-        ({"release_branch_result": "moved"}, "release_branch_result"),
+        ({"release_branch_result": "force_pushed"}, "release_branch_result"),
         ({"bump": None}, "version bump"),
         ({"bump": {"pull_request": "4242"}}, "pull request"),
         (
@@ -602,14 +618,29 @@ def test_runner_repository_must_be_a_slug(stub, tmp_path, repository):
 DOCS_STEP = "megatron_bridge_docs_versions"
 PINS_STEP = "speech_tutorial_branch_pins"
 PINS_URL = f"https://github.com/{REPOSITORY}/pull/4243"
+DIVERGED = (
+    "docs/versions1.json on r0.8.0 differs from the commit the docs-versions change was "
+    "made on, so its cherry-pick needs a merge."
+)
 
 
 def test_live_follow_ups_print_after_the_freeze_lines(stub, tmp_path):
     """Print each completed follow-up, and its PR, after the freeze's own lines."""
     pins_pull = {"number": 4243, "url": PINS_URL, "operation": "created"}
     after = [
-        {"name": DOCS_STEP, "state": "succeeded"},
-        {"name": PINS_STEP, "state": "succeeded", "pull_request": pins_pull},
+        {
+            "step": DOCS_STEP,
+            "state": "succeeded",
+            "source_commit": "d" * 40,
+            "release_commit": "e" * 40,
+        },
+        {
+            "step": PINS_STEP,
+            "state": "succeeded",
+            "notebooks": 2,
+            "branch_result": "created",
+            "pull_request": pins_pull,
+        },
     ]
     script(stub, [answer(after_freeze=after)])
     env = environment(stub, tmp_path)
@@ -628,13 +659,18 @@ def test_live_follow_ups_print_after_the_freeze_lines(stub, tmp_path):
 
 def test_dry_run_follow_ups_are_planned(stub, tmp_path):
     """A dry run plans the follow-ups and reports them as planned."""
-    script(stub, [planned(after_freeze=[{"name": DOCS_STEP, "state": "planned"}])])
+    after = [
+        {"step": DOCS_STEP, "state": "planned"},
+        {"step": PINS_STEP, "state": "planned", "notebooks": 2},
+    ]
+    script(stub, [planned(after_freeze=after)])
     env = environment(stub, tmp_path, DRY_RUN="true")
     result = run(env)
     assert result.returncode == 0, result.stdout
-    assert unmasked(result.stdout)[-1] == (
-        f"After the freeze, the release writer planned {DOCS_STEP}."
-    )
+    assert unmasked(result.stdout)[-2:] == [
+        f"After the freeze, the release writer planned {DOCS_STEP}.",
+        f"After the freeze, the release writer planned {PINS_STEP}.",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -642,26 +678,26 @@ def test_dry_run_follow_ups_are_planned(stub, tmp_path):
     [
         (
             {
-                "name": DOCS_STEP,
+                "step": DOCS_STEP,
                 "state": "failed",
-                "error": "upstream_error",
-                "message": "Could not update docs/versions1.json on main.",
+                "reason": "docs_versions_diverged",
+                "message": DIVERGED,
             },
-            "Could not update docs/versions1.json on main.",
+            DIVERGED,
         ),
         (
             {
-                "name": DOCS_STEP,
+                "step": DOCS_STEP,
                 "state": "failed",
-                "error": "refused",
-                "reason": "tip_moved",
+                "reason": "github_unavailable",
+                "outcome": "unknown",
             },
             f"After the freeze, the release writer could not complete {DOCS_STEP} "
-            "(error=refused reason=tip_moved).",
+            "(reason=github_unavailable outcome=unknown).",
         ),
         (
             {
-                "name": DOCS_STEP,
+                "step": DOCS_STEP,
                 "state": "failed",
                 "message": "See https://127.0.0.1/x",
             },
@@ -672,7 +708,14 @@ def test_dry_run_follow_ups_are_planned(stub, tmp_path):
 )
 def test_failed_follow_up_sets_outputs_then_fails(stub, tmp_path, entry, printed):
     """Keep the core outputs for the announcement, then fail the step with the reason."""
-    after = [entry, {"name": PINS_STEP, "state": "succeeded"}]
+    pins = {
+        "step": PINS_STEP,
+        "state": "succeeded",
+        "notebooks": 0,
+        "branch_result": None,
+        "pull_request": None,
+    }
+    after = [entry, pins]
     script(stub, [answer(after_freeze=after)])
     env = environment(stub, tmp_path)
     result = run(env)
@@ -691,13 +734,14 @@ def test_failed_follow_up_sets_outputs_then_fails(stub, tmp_path, entry, printed
 @pytest.mark.parametrize(
     ("after", "problem"),
     [
-        ({"name": DOCS_STEP}, "after_freeze list"),
+        ({"step": DOCS_STEP}, "after_freeze list"),
         (None, "after_freeze list"),
         (["x"], "after_freeze step"),
-        ([{"name": "docs versions", "state": "succeeded"}], "after_freeze step"),
-        ([{"name": DOCS_STEP, "state": "planned"}], "after_freeze state"),
+        ([{"step": "docs versions", "state": "succeeded"}], "after_freeze step"),
+        ([{"name": DOCS_STEP, "state": "succeeded"}], "after_freeze step"),
+        ([{"step": DOCS_STEP, "state": "planned"}], "after_freeze state"),
         (
-            [{"name": DOCS_STEP, "state": "succeeded", "pull_request": "4243"}],
+            [{"step": DOCS_STEP, "state": "succeeded", "pull_request": "4243"}],
             "pull request",
         ),
     ],

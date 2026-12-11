@@ -62,11 +62,21 @@ MISSING_OIDC = (
     "for a reusable workflow, to the calling job."
 )
 ALREADY_AT_CUTOFF = "The release branch already points to the verified cutoff."
+MOVED_TO_CUTOFF = "The existing release branch was moved to the verified cutoff."
+BRANCH_RESULTS = {
+    "created": (),
+    "exists_at_cutoff": (ALREADY_AT_CUTOFF,),
+    "moved": (MOVED_TO_CUTOFF,),
+}
 INVALID_TARGETS = (
     "bump-targets must be a JSON array of objects with python-package and src-dir "
     "strings."
 )
-LANDINGS = {"fast_forward": "fast-forward", "merge": "merge commit"}
+LANDINGS = {
+    "fast_forward": "fast-forward",
+    "merge": "merge commit",
+    "up_to_date": "already up to date",
+}
 AFTER_FREEZE_STATES = {True: ("planned", "failed"), False: ("succeeded", "failed")}
 NO_PULL_REQUEST = {"number": "", "url": "", "operation": ""}
 
@@ -485,7 +495,7 @@ def post_until_answered(
         attempt += 1
         token = oidc_token(environ, sleep)
         body = json.dumps(
-            {"id_token": token, **request}, separators=(",", ":")
+            {"id_token": token, **request}, separators=(",", ":"), ensure_ascii=False
         ).encode()
         status = 0
         try:
@@ -655,19 +665,17 @@ def live_effects(
         context: The request and this run's repository.
 
     Returns:
-        The already-points and pull request lines, and the pull request fields.
+        The release branch and pull request lines, and the pull request fields.
 
     Raises:
         ActionError: A result is missing or invalid.
     """
-    lines = []
     branch_result = body.get("release_branch_result")
-    if branch_result not in ("created", "exists_at_cutoff"):
+    if branch_result not in BRANCH_RESULTS:
         raise ActionError(
             "The release writer returned an invalid release_branch_result."
         )
-    if branch_result == "exists_at_cutoff":
-        lines.append(ALREADY_AT_CUTOFF)
+    lines = list(BRANCH_RESULTS[branch_result])
     bump = body.get("bump")
     if not isinstance(bump, dict):
         raise ActionError("The release writer returned no version bump.")
@@ -691,7 +699,7 @@ def failed_step(entry: dict, name: str, hostname: str) -> str:
         return message
     codes = " ".join(
         f"{field}={code(entry[field])}"
-        for field in ("error", "reason")
+        for field in ("reason", "outcome")
         if field in entry
     )
     return (
@@ -706,8 +714,9 @@ def after_freeze_results(
     """Check the follow-up steps the writer ran after the freeze and describe them.
 
     Args:
-        entries: The ``after_freeze`` list; each entry has a ``name`` and a ``state``,
-            and may report a ``pull_request`` or, when failed, a ``message``.
+        entries: The ``after_freeze`` list; each entry names its ``step`` and
+            ``state``, and may report a ``pull_request``. A failed entry holds a
+            ``reason`` and either the template's ``message`` or the upstream ``outcome``.
         dry_run: Whether the freeze was a dry run.
         context: The request and this run's repository.
 
@@ -721,7 +730,7 @@ def after_freeze_results(
         raise ActionError("The release writer returned an invalid after_freeze list.")
     lines, errors = [], []
     for entry in entries:
-        name = code(entry.get("name")) if isinstance(entry, dict) else "<invalid>"
+        name = code(entry.get("step")) if isinstance(entry, dict) else "<invalid>"
         if name == "<invalid>":
             raise ActionError(
                 "The release writer returned an invalid after_freeze step."
@@ -924,7 +933,8 @@ def publish_result(body: dict, context: Context) -> Outcome:
         context: The request and this run's repository.
 
     Returns:
-        The release's ``html_url`` line, as the template printed it, and the outputs.
+        The release's URL line, as the template printed its ``html_url``, and the
+        outputs.
 
     Raises:
         ActionError: The answer names another tag or repository, or is invalid.
@@ -933,15 +943,15 @@ def publish_result(body: dict, context: Context) -> Outcome:
     plan = checked(body.get("plan"), {"tag": is_line}, "plan")
     if plan["tag"] != f"{settings['tag_prefix']}v{inputs['release_version']}":
         raise ActionError("The release writer planned another release tag.")
-    release = checked(body.get("release"), {"html_url": is_url_line}, "GitHub release")
-    if not release["html_url"].startswith(
+    release = checked(body.get("release"), {"url": is_url_line}, "GitHub release")
+    if not release["url"].startswith(
         f"{context.server}/{context.repository}/releases/"
     ):
         raise ActionError(
             "The release writer returned a release URL for another repository."
         )
-    outputs = {"tag": plan["tag"], "html-url": release["html_url"]}
-    return Outcome((release["html_url"],), outputs)
+    outputs = {"tag": plan["tag"], "html-url": release["url"]}
+    return Outcome((release["url"],), outputs)
 
 
 OPERATIONS = {

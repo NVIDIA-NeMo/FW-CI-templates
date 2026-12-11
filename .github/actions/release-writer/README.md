@@ -53,14 +53,15 @@ jobs:
 
 On 200 it prints the same lines as the in-repository freeze: `version=<release branch>`,
 `The release branch already points to the verified cutoff.` when the branch existed, and
-`Created|Updated pull request #N (<owner>:<bump branch> => <base>)`. A dry run prints only the
-`version=` line.
+`Created|Updated pull request #N (<owner>:<bump branch> => <base>)`. A legacy refreeze that moved
+an existing release branch prints `The existing release branch was moved to the verified cutoff.`
+A dry run prints only the `version=` line.
 
 The writer then runs the follow-up steps the repository's grant selects, and reports each one in
-`after_freeze`. The action prints one line per planned or completed step, plus its PR when it
-opened one. When a step failed, the action still sets the outputs above, prints the step's
-message as `::error::` and fails. `_code_freeze.yml` announces the freeze whenever the release
-branch is set.
+`after_freeze` with its `step` and `state`. The action prints one line per planned or completed
+step, plus its PR when it opened one. When a step failed, the action still sets the outputs above,
+prints the step's template `message`, or its `reason` and `outcome`, as `::error::` and fails.
+`_code_freeze.yml` announces the freeze whenever the release branch is set.
 
 ## `release-writer/version-bump`
 
@@ -78,7 +79,7 @@ branch is set.
 | `next-version` | The first target's version after the bump. |
 | `bump-branch` | Branch the bump targets. |
 | `commit`, `pull-request-number`, `pull-request-url` | The bump commit and its PR. Empty for a dry run. |
-| `landed`, `landed-commit` | `fast_forward` or `merge`, and the new branch tip, when the writer landed the bump. Empty when the PR waits for review. |
+| `landed`, `landed-commit` | `fast_forward`, `merge`, or `up_to_date` when the branch already held the bump commit, and the branch tip, when the writer landed the bump. Empty when the PR waits for review. |
 
 It prints `release-version=` and `next-version=` and, for a live bump,
 `Version bump pull request: <url>`, which also goes to the step summary.
@@ -95,7 +96,7 @@ It prints `release-version=` and `next-version=` and, for a live bump,
 | Output | Description |
 | --- | --- |
 | `tag` | Release tag. |
-| `html-url` | URL of the GitHub release, which the action also prints. |
+| `html-url` | URL of the GitHub release, the writer's `release.url`, which the action also prints. |
 
 Only a live release calls it. Rehearsals render the payload and send no request.
 

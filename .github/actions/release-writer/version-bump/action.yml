@@ -63,7 +63,7 @@ outputs:
     description: URL of the version bump PR; empty for a dry run
     value: ${{ steps.bump.outputs.pull-request-url }}
   landed:
-    description: fast_forward or merge when the writer landed the bump on the branch; empty when the PR awaits review or for a dry run
+    description: fast_forward, merge, or up_to_date when the branch already held the bump commit; empty when the PR awaits review or for a dry run
     value: ${{ steps.bump.outputs.landed }}
   landed-commit:
     description: Branch tip after landing; empty when not landed

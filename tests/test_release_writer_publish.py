@@ -44,7 +44,7 @@ def answer(**fields):
             "name": "NVIDIA NeMo-Gym 1.2.3rc1",
             "prerelease": True,
         },
-        "release": {"html_url": HTML_URL, "result": "created"},
+        "release": {"tag_result": "created", "result": "created", "url": HTML_URL},
     }
     body.update(fields)
     return (200, body)
@@ -122,6 +122,20 @@ def test_large_notes_reach_the_writer_intact(stub, tmp_path):
     assert json.loads(release.body)["settings"]["notes"] == notes
 
 
+def test_non_ascii_notes_are_sent_as_utf8_within_the_writer_body_limit(stub, tmp_path):
+    """Send GitHub's longest notes unescaped, so they fit the writer's 512 KiB body limit."""
+    notes = "🤖" * 125_000
+    script(stub, [answer()])
+    env = environment(
+        stub, tmp_path, PAYLOAD_FILE=write_payload(tmp_path, notes, "wide.txt")
+    )
+    assert publish(env).returncode == 0
+    (release,) = calls(stub, RELEASE_PATH)
+    assert len(release.body) <= 512 * 1024
+    assert b"\\u" not in release.body
+    assert json.loads(release.body.decode("utf-8"))["settings"]["notes"] == notes
+
+
 def test_resumed_release_says_so(stub, tmp_path):
     """A re-run returns the stored release and says it resumed."""
     script(stub, [answer(resumed=True)])
@@ -160,11 +174,12 @@ def test_unreadable_payload_stops_before_any_request(stub, tmp_path, contents, m
         ({"plan": {"tag": TAG + "\n::warning::x"}}, "tag"),
         ({"plan": None}, "no plan"),
         ({"release": None}, "no GitHub release"),
-        ({"release": {"html_url": HTML_URL + "\n::warning::x"}}, "html_url"),
+        ({"release": {"url": HTML_URL + "\n::warning::x"}}, "invalid url"),
+        ({"release": {"html_url": HTML_URL, "result": "created"}}, "invalid url"),
         (
             {
                 "release": {
-                    "html_url": f"https://github.com/NVIDIA-NeMo/RL/releases/tag/{TAG}"
+                    "url": f"https://github.com/NVIDIA-NeMo/RL/releases/tag/{TAG}"
                 }
             },
             "another repository",

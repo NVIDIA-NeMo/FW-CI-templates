@@ -24,10 +24,10 @@
 # (and alerts Slack) otherwise.
 #
 # Deliberately NOT triggered per-PR: intended to be scheduled by the caller
-# instead (see the example caller below). A departed member makes
-# _suggest_reviewers.yml's reviewer-request API call fail atomically for the
-# ENTIRE suggestion batch wherever they'd be suggested (single batch call,
-# see that workflow's comment on it) -- so this needs to be caught promptly
+# instead (see the example caller below). A departed member makes a
+# reviewer-request API call fail atomically for the ENTIRE suggestion
+# batch wherever they'd be suggested (single batch call) -- so this needs
+# to be caught promptly
 # on its own cadence, independent of whichever PR happens to touch a
 # CODEOWNERS-covered path first, not as a per-PR check that only 1 in N PRs
 # would even exercise.

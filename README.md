@@ -159,7 +159,7 @@ Validate locally with:
 ```sh
 python3 -m unittest discover -s .github/scripts -p 'test_codeowners_suggestions.py'
 python3 -m unittest discover -s .github/scripts -p 'test_review_suggestions.py'
-actionlint .github/workflows/_suggest_reviewers.yml .github/workflows/pre-flight.yml
+actionlint .github/workflows/pre-flight.yml
 ```
 
 ## GitHub CODEOWNERS on GitLab

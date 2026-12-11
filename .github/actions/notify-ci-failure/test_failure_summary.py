@@ -124,16 +124,33 @@ class FailureSummaryTests(unittest.TestCase):
             tagged["blocks"][-1]["text"]["text"],
             f"cc <!subteam^S0123ABCDEF>\n{link}",
         )
+        for padded in (" S0123ABCDEF\n", "S" + "A" * 6, "S" + "A" * 20):
+            with self.subTest(padded=padded):
+                text = build_payload(needs, {**CONTEXT, "MENTION_GROUP_ID": padded})
+                self.assertIn(
+                    f"<!subteam^{padded.strip()}>", text["blocks"][-1]["text"]["text"]
+                )
+        blank = build_payload(needs, {**CONTEXT, "MENTION_GROUP_ID": " \n"})
+        self.assertEqual(blank["blocks"][-1]["text"]["text"], link)
+
+    def test_invalid_mention_is_rejected_even_without_a_failure(self):
         for value in (
             "<!channel>",
             "U0123ABCDEF",
             "S0123ABCDEF> <!here",
             "s0123abcdef",
+            "S0123 ABCDEF",
+            "S" + "A" * 5,
+            "S" + "A" * 21,
         ):
-            with self.subTest(value=value):
-                with self.assertRaises(ValueError) as error:
-                    build_payload(needs, {**CONTEXT, "MENTION_GROUP_ID": value})
-                self.assertNotIn(value, str(error.exception))
+            for result in ("failure", "success"):
+                with self.subTest(value=value, result=result):
+                    with self.assertRaises(ValueError) as error:
+                        build_payload(
+                            json.dumps({"tests": {"result": result}}),
+                            {**CONTEXT, "MENTION_GROUP_ID": value},
+                        )
+                    self.assertNotIn(value, str(error.exception))
 
     def test_cli_emits_payload_or_nothing_and_rejects_invalid_json(self):
         for needs, expected in (
@@ -158,7 +175,7 @@ class FailureSummaryTests(unittest.TestCase):
                 else:
                     self.assertEqual(result.stdout, "")
 
-    def run_action(self, needs, curl_status=0):
+    def run_action(self, needs, curl_status=0, mention=""):
         # Execute the actual composite shell payload, not a separately copied implementation.
         action = (ACTION_DIR / "action.yml").read_text()
         shell = "\n".join(
@@ -183,6 +200,7 @@ class FailureSummaryTests(unittest.TestCase):
                     **os.environ,
                     **CONTEXT,
                     "NEEDS_JSON": needs,
+                    "MENTION_GROUP_ID": mention,
                     "WEBHOOK": "https://example.invalid/slack",
                     "GITHUB_ACTION_PATH": str(ACTION_DIR.resolve()),
                     "GITHUB_OUTPUT": str(output),
@@ -221,6 +239,21 @@ class FailureSummaryTests(unittest.TestCase):
 
     def test_action_invalid_input_does_not_send(self):
         result, output, captured = self.run_action("INVALID")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(output, "")
+        self.assertEqual(captured, "")
+
+    def test_action_passes_the_mention_input_to_the_alert(self):
+        self.assertIn(
+            "MENTION_GROUP_ID: ${{ inputs.mention-group-id }}",
+            (ACTION_DIR / "action.yml").read_text(),
+        )
+        needs = '{"test":{"result":"failure"}}'
+        result, output, captured = self.run_action(needs, mention="S0123ABCDEF")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output, "notified=true\n")
+        self.assertIn("<!subteam^S0123ABCDEF>", captured)
+        result, output, captured = self.run_action(needs, mention="@oncall")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(output, "")
         self.assertEqual(captured, "")

@@ -29,6 +29,8 @@ notify-failure:
       with:
         needs-json: ${{ toJSON(needs) }}
         webhook: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}
+        # Optional: Slack user group to tag, for example an on-call rotation.
+        mention-group-id: ${{ vars.SLACK_ONCALL_GROUP_ID }}
 ```
 
 The `workflow_dispatch` example assumes a boolean `send_notification` input
@@ -49,8 +51,9 @@ or cross-run deduplication.
 Inputs are `needs-json` (the complete `toJSON(needs)` object), `webhook`, and
 the optional `mention-group-id`. Set `mention-group-id` to a Slack user group ID
 (for example `S0123ABCDEF`) to tag that group, such as an on-call rotation, in
-the alert; leave it empty to tag no one. Anything other than a group ID fails
-the step without sending.
+the alert; leave it empty to tag no one. Surrounding whitespace is ignored.
+Anything other than a group ID fails the step without sending, on any run, so a
+wrong value shows up before the first real failure.
 Only job IDs and results are included; `outputs` are ignored. Metadata and job
 IDs are plain text, so they cannot inject Slack mentions or links. Large
 summaries are bounded to Slack's limits, showing failures first. Invalid input
@@ -75,5 +78,5 @@ python3 -m unittest discover -s .github/actions/send-slack-alert -p "test_*.py"
 
 Tests execute the composite shell payload with a fake curl, covering successful
 and failed delivery, no-failure suppression, setup failures/skipped consumers,
-malformed input, escaping, run attempts, large summaries, and output exclusion.
+malformed input, escaping, the optional group mention, run attempts, large summaries, and output exclusion.
 The existing sender suite covers HTTP rejection with a local server.

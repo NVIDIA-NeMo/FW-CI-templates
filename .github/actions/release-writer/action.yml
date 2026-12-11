@@ -85,4 +85,4 @@ runs:
         RELEASE_BRANCH_PREFIX: ${{ inputs.release-branch-prefix }}
         NEXT_PRE_RELEASE: ${{ inputs.next-pre-release }}
         NEXT_DEV: ${{ inputs.next-dev }}
-      run: python3 -I "$GITHUB_ACTION_PATH/release_writer.py"
+      run: python3 -I "$GITHUB_ACTION_PATH/release_writer.py" code-freeze

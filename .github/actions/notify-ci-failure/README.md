@@ -29,7 +29,7 @@ notify-failure:
       with:
         needs-json: ${{ toJSON(needs) }}
         webhook: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}
-        # Optional: Slack user group to tag, for example an on-call rotation.
+        # Optional: Slack user group(s) to tag, for example an on-call rotation.
         mention-group-id: ${{ vars.SLACK_ONCALL_GROUP_ID }}
 ```
 
@@ -51,8 +51,10 @@ or cross-run deduplication.
 Inputs are `needs-json` (the complete `toJSON(needs)` object), `webhook`, and
 the optional `mention-group-id`. Set `mention-group-id` to a Slack user group ID
 (for example `S0123ABCDEF`) to tag that group, such as an on-call rotation, in
-the alert; leave it empty to tag no one. Surrounding whitespace is ignored.
-Anything other than a group ID fails the step without sending, whenever the
+the alert; leave it empty to tag no one. To tag several groups, list up to five
+IDs separated by spaces or commas (`S0123ABCDEF S0456ABCDEF`); they are tagged
+in the order given. Surrounding whitespace is ignored.
+Anything other than group IDs fails the step without sending, whenever the
 step runs. The example job runs only after a failure, so there a wrong value
 shows up on the first failing run; check the ID when you set it.
 Only job IDs and results are included; `outputs` are ignored. Metadata and job

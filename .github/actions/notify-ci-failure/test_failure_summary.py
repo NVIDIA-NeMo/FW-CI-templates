@@ -133,6 +133,24 @@ class FailureSummaryTests(unittest.TestCase):
         blank = build_payload(needs, {**CONTEXT, "MENTION_GROUP_ID": " \n"})
         self.assertEqual(blank["blocks"][-1]["text"]["text"], link)
 
+    def test_mention_tags_several_groups_in_order(self):
+        needs = '{"tests":{"result":"failure"}}'
+        link = build_payload(needs, CONTEXT)["blocks"][-1]["text"]["text"]
+        for value in (
+            "S0123ABCDEF S0456ABCDEF",
+            "S0123ABCDEF,S0456ABCDEF",
+            " S0123ABCDEF,\n S0456ABCDEF ,",
+        ):
+            with self.subTest(value=value):
+                tagged = build_payload(needs, {**CONTEXT, "MENTION_GROUP_ID": value})
+                self.assertEqual(
+                    tagged["blocks"][-1]["text"]["text"],
+                    f"cc <!subteam^S0123ABCDEF> <!subteam^S0456ABCDEF>\n{link}",
+                )
+        five = " ".join(f"S012345678{i}" for i in range(5))
+        text = build_payload(needs, {**CONTEXT, "MENTION_GROUP_ID": five})
+        self.assertEqual(text["blocks"][-1]["text"]["text"].count("<!subteam^"), 5)
+
     def test_invalid_mention_is_rejected_even_without_a_failure(self):
         for value in (
             "<!channel>",
@@ -142,6 +160,9 @@ class FailureSummaryTests(unittest.TestCase):
             "S0123 ABCDEF",
             "S" + "A" * 5,
             "S" + "A" * 21,
+            "S0123ABCDEF U0456ABCDEF",
+            "S0123ABCDEF;S0456ABCDEF",
+            " ".join(f"S012345678{i}" for i in range(6)),
         ):
             for result in ("failure", "success"):
                 with self.subTest(value=value, result=result):

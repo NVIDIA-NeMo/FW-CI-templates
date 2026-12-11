@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 RESULTS = {"success", "failure", "skipped", "cancelled"}
 TEXT_LIMIT = 2800  # Leave room below Slack's 3000-character section limit.
+MAX_GROUPS = 5
 
 
 def bounded(text, limit=TEXT_LIMIT):
@@ -21,11 +22,15 @@ def bounded(text, limit=TEXT_LIMIT):
 
 def build_payload(raw_needs, context):
     """Return None when no job failed; reject invalid input without echoing it."""
-    # The only mention allowed: one Slack user group, by ID, chosen by the caller.
+    # The only mentions allowed: Slack user groups, by ID, chosen by the caller.
     # Checked first, so a bad value fails on any run, not only on a failing one.
-    group = context.get("MENTION_GROUP_ID", "").strip()
-    if group and not re.fullmatch(r"S[A-Z0-9]{6,20}", group):
-        raise ValueError("mention-group-id must be a Slack user group ID")
+    groups = [g for g in re.split(r"[\s,]+", context.get("MENTION_GROUP_ID", "")) if g]
+    if len(groups) > MAX_GROUPS or not all(
+        re.fullmatch(r"S[A-Z0-9]{6,20}", group) for group in groups
+    ):
+        raise ValueError(
+            f"mention-group-id must be at most {MAX_GROUPS} Slack user group IDs"
+        )
     try:
         needs = json.loads(raw_needs)
     except (ValueError, TypeError):
@@ -86,7 +91,8 @@ def build_payload(raw_needs, context):
     if len(shown) < len(lines):
         shown.append(f"… {len(lines) - len(shown)} more jobs; see the run for details.")
     run_url = f"{server}/{repository}/actions/runs/{run_id}/attempts/{attempt}"
-    mention = f"cc <!subteam^{group}>\n" if group else ""
+    tags = " ".join(f"<!subteam^{group}>" for group in groups)
+    mention = f"cc {tags}\n" if groups else ""
     return {
         # Slack may parse the accessibility fallback even when blocks are plain text.
         "text": escape(

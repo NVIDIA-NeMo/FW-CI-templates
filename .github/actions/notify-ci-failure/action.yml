@@ -10,7 +10,7 @@ inputs:
     description: Slack incoming webhook supplied by the calling repository
     required: true
   mention-group-id:
-    description: Optional Slack user group ID (S...) to tag in the alert; empty tags no one
+    description: Optional Slack user group IDs (S...) to tag in the alert, up to five, separated by spaces or commas; empty tags no one
     required: false
     default: ""
 outputs:

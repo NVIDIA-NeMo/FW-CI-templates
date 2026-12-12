@@ -244,7 +244,11 @@ The writer runs `googleapis/release-please-action` v4.4.1 (commit
 tag and GitHub release, as the action did. When the grant names an auto-merge and the run
 created or updated a release PR, the writer then merges that PR the way
 `gh pr merge <number> --squash` did: up to the grant's attempts, refusing a PR whose merge state
-is blocked, behind or dirty, and waiting between attempts.
+is blocked, behind or dirty, and waiting between attempts. When a retry of the run attempt lost
+the outputs of its first release-please run, the second run reports no release PR. The writer
+then merges the PR the first run created or updated and marks the merge `recovered`. The action
+accepts such a merge by its own number, keeps the second run's outputs, and still refuses a merge
+of a PR that release-please did not report and the writer did not recover.
 
 The action prints `Created release <tag>: <url>` per release, `Release pull request #<number>
 (<head> => <base>)` for the release PR, and, for an auto-merge, `auto-merging release PR #<number>`

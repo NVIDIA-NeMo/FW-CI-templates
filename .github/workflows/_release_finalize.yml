@@ -14,6 +14,16 @@
 
 name: "Release: finalize (GH release + docs + notify)"
 
+# A live release asks the organization's CI-Events release writer, which holds
+# the release credential, to tag the release commit and publish the GitHub
+# release with the notes this workflow renders. The writer only acts for a
+# caller its policy names: the caller's release workflow on its protected
+# branch, pinning this workflow by commit SHA, in the named environment.
+# Rehearsals render the release payload with the job token and send no request.
+# The calling job must grant id-token: write and pull-requests: read. A branch
+# or tag release-ref reaches the writer as the commit this job checks out for
+# it, the commit whose notes it renders.
+
 defaults:
   run:
     shell: bash -x -e -u -o pipefail {0}
@@ -142,13 +152,10 @@ on:
         required: false
         type: string
         default: "./"
-      app-id:
-        type: string
-        required: true
-        description: GitHub App ID for minting the bot token used by create-gh-release.
     secrets:
-      BOT_KEY:
-        required: true
+      OIDC_EXCHANGE_URL:
+        description: Base URL of the organization's OIDC exchange service, which also routes release writer requests; rehearsals need none
+        required: false
       SLACK_WEBHOOK_ADMIN:
         required: false
       AWS_ASSUME_ROLE_ARN:
@@ -174,6 +181,10 @@ permissions:
 jobs:
   create-gh-release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
     environment: ${{ (inputs.validate-only || inputs.dry-run) && 'public' || 'main' }}
     if: |
       inputs.create-gh-release == true
@@ -186,18 +197,11 @@ jobs:
       VERSION: ${{ inputs.release-version }}
       TAG_PREFIX: ${{ inputs.gh-release-tag-prefix || '' }}
     steps:
-      - uses: actions/create-github-app-token@v2
-        id: app-token
-        with:
-          app-id: ${{ inputs.app-id }}
-          private-key: ${{ secrets.BOT_KEY }}
-
       - name: Checkout repository
         uses: actions/checkout@v6
         with:
           path: ${{ github.run_id }}
           ref: ${{ inputs.release-ref }}
-          token: ${{ steps.app-token.outputs.token }}
           fetch-depth: 0
           fetch-tags: true
 
@@ -230,7 +234,7 @@ jobs:
         if: inputs.gh-release-use-changelog-builder == true
         uses: mikepenz/release-changelog-builder-action@v6.1.0
         env:
-          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           configuration: ${{ github.run_id }}/${{ inputs.gh-release-changelog-config }}
           owner: ${{ github.repository_owner }}
@@ -246,8 +250,6 @@ jobs:
         id: version-number
         env:
           SHA: ${{ inputs.release-ref }}
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          IS_INERT: ${{ inputs.validate-only || inputs.dry-run }}
           BUILT_CHANGELOG: ${{ steps.build-changelog.outputs.changelog }}
         run: |
           cd ${{ github.run_id }}
@@ -289,20 +291,30 @@ jobs:
                   )
           echo -E "$PAYLOAD" > payload.txt
 
-          CMD=$(echo -E 'curl -L \
-            -X POST \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer '"$GH_TOKEN"'" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            https://api.github.com/repos/'"$REPOSITORY"'/releases \
-            -d @payload.txt
-          ')
-
-          if [[ "$IS_INERT" == "true" ]]; then
-            echo -E "$CMD"
-          else
-            eval "$CMD"
+      - name: Resolve release-ref to a commit
+        id: release-commit
+        if: ${{ !inputs.validate-only && !inputs.dry-run }}
+        env:
+          RELEASE_REF: ${{ inputs.release-ref }}
+        run: |
+          if [[ "$RELEASE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            COMMIT="$RELEASE_REF"
+          elif ! COMMIT=$(git -C "$GITHUB_RUN_ID" rev-parse --verify --quiet 'HEAD^{commit}'); then
+            echo "::error::release-ref does not resolve to a commit of $GITHUB_REPOSITORY. Pass a full commit SHA, or a branch or tag that exists."
+            exit 1
           fi
+          echo "sha=$COMMIT" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Request the GitHub release
+        if: ${{ !inputs.validate-only && !inputs.dry-run }}
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/release-writer/publish-release@ef5bdc50a769fa69c86be05782f8c03233268d38
+        with:
+          url: ${{ secrets.OIDC_EXCHANGE_URL }}
+          release-ref: ${{ steps.release-commit.outputs.sha }}
+          release-version: ${{ inputs.release-version }}
+          library-name: ${{ inputs.library-name }}
+          tag-prefix: ${{ inputs.gh-release-tag-prefix }}
+          payload-file: ${{ github.run_id }}/${{ inputs.root-dir }}/payload.txt
 
   build-docs:
     needs: [create-gh-release]

@@ -42,7 +42,6 @@ class ReleasePayloadTests(unittest.TestCase):
                 "github.run_id": "run",
                 "inputs.root-dir": root_dir,
                 "inputs.release-ref": "a" * 40,
-                "steps.app-token.outputs.token": "test-token",
                 "inputs.validate-only || inputs.dry-run": "true",
                 "steps.build-changelog.outputs.changelog": (generated or "") if builder_enabled else "",
                 "steps.build-changelog.outputs.changelog != ''": "true" if generated and builder_enabled else "false",

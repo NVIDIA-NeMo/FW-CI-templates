@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check the code freeze workflow's request job, outputs and unchanged announcement."""
 
-import importlib.util
 import json
 import re
 from pathlib import Path
@@ -11,6 +10,7 @@ import pytest
 import yaml
 from jinja2 import Environment, StrictUndefined
 
+from release_writer_stub import load_client
 from test_release_identity import expression
 
 
@@ -41,16 +41,6 @@ SLACK_MESSAGE = (
     "in the `Autobot cherrypick (${{ env.RELEASE_BRANCH }})` check. If it fails, the "
     "check says why, and our team ${{ env.SLACK_WEBHOOK_ADMIN }} can help.\n"
 )
-
-
-def load_client():
-    """Import the action script to read the environment names it consumes."""
-    spec = importlib.util.spec_from_file_location(
-        "release_writer_fields", ACTION_PATH / "release_writer.py"
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def evaluate(value, context):
@@ -160,18 +150,43 @@ def test_action_passes_every_input_as_data():
     """Hand each input to the stdlib client through its own environment variable."""
     (step,) = ACTION["runs"]["steps"]
     assert ACTION["runs"]["using"] == "composite"
-    assert step["run"] == 'python3 -I "$GITHUB_ACTION_PATH/release_writer.py"'
+    assert step["run"] == (
+        'python3 -I "$GITHUB_ACTION_PATH/release_writer.py" code-freeze'
+    )
     variables = {
         name: f"${{{{ inputs.{name.lower().replace('_', '-')} }}}}"
-        for _, _, name, _ in load_client().FIELDS
+        for name in load_client().OPERATIONS["code-freeze"].variables
     }
     assert step["env"] == {"OIDC_EXCHANGE_URL": "${{ inputs.url }}", **variables}
+
+
+@pytest.mark.parametrize(
+    ("result", "release_branch", "announced"),
+    [
+        ("success", "r0.8.0", True),
+        ("failure", "r0.8.0", True),
+        ("failure", "", False),
+        ("cancelled", "r0.8.0", False),
+    ],
+)
+def test_notify_announces_whenever_the_release_branch_is_set(
+    result, release_branch, announced
+):
+    """Announce a freeze whose follow-up failed; skip a refused or cancelled freeze."""
+    condition = NOTIFY["if"]
+    assert condition == (
+        "${{ !cancelled() && needs.request-freeze.outputs.release-branch != '' }}"
+    )
+    source = condition.replace("!cancelled()", repr(result != "cancelled"))
+    source = source.replace(
+        "needs.request-freeze.outputs.release-branch", repr(release_branch)
+    )
+    assert expression(source, {}) is announced
 
 
 def test_notify_announces_the_freeze_like_today():
     """Keep the announcement, its environments and secrets; only the source job changed."""
     assert NOTIFY["needs"] == ["request-freeze"]
-    assert "if" not in NOTIFY
     assert NOTIFY["permissions"] == {"contents": "read"}
     assert NOTIFY["env"] == {
         "SLACK_WEBHOOK": "${{ secrets.SLACK_WEBHOOK }}",

@@ -138,6 +138,7 @@ jobs:
   notify:
     runs-on: ubuntu-latest
     needs: [request-freeze]
+    if: ${{ !cancelled() && needs.request-freeze.outputs.release-branch != '' }}
     permissions:
       contents: read
     environment:

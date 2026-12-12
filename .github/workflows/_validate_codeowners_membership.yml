@@ -60,9 +60,9 @@
 #   it failed with the roster token.
 # The service answers only a caller its policy names, running on the granted
 # branch and events and pinning this workflow by commit SHA. Every calling job
-# must grant id-token: write. Callers without OIDC_EXCHANGE_URL keep both
-# lookups on the existing secrets: NVIDIA_MANAGEMENT_ORG_PAT expands teams, and
-# ROSTER_TOKEN (or NVIDIA_MANAGEMENT_ORG_PAT) reads the roster.
+# must grant id-token: write. Callers without OIDC_EXCHANGE_URL keep the
+# roster lookup on ROSTER_TOKEN; team expansion then fails when CODEOWNERS
+# names a team.
 on:
   workflow_call:
     inputs:
@@ -72,10 +72,7 @@ on:
         type: string
     secrets:
       OIDC_EXCHANGE_URL:
-        description: "Base URL of the organization's OIDC exchange service. Team expansion then uses an exchanged token and the roster check asks the service; required when CODEOWNERS names teams and the existing fallback secret is absent."
-        required: false
-      NVIDIA_MANAGEMENT_ORG_PAT:
-        description: "Existing credential for callers without OIDC_EXCHANGE_URL that use one token for the roster and team lookup"
+        description: "Base URL of the organization's OIDC exchange service. Team expansion then uses an exchanged token and the roster check asks the service; required when CODEOWNERS names teams."
         required: false
       ROSTER_TOKEN:
         description: "Token for the private SSO roster lookup; unused with OIDC_EXCHANGE_URL"
@@ -188,12 +185,9 @@ jobs:
         if: needs.extract-codeowners-users.outputs.teams != '[]'
         env:
           EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
-          FALLBACK_TOKEN: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
         run: |
           if [[ -n "$EXCHANGE_URL" ]]; then
             echo "source=exchange" | tee -a "$GITHUB_OUTPUT"
-          elif [[ -n "$FALLBACK_TOKEN" ]]; then
-            echo "source=fallback" | tee -a "$GITHUB_OUTPUT"
           else
             echo "::error::CODEOWNERS names teams. Pass the OIDC_EXCHANGE_URL secret to expand them."
             exit 1
@@ -210,7 +204,7 @@ jobs:
       - name: Expand teams to member usernames
         id: expand
         env:
-          GH_TOKEN: ${{ steps.credential.outputs.source == 'exchange' && steps.membership-token.outputs.token || secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
+          GH_TOKEN: ${{ steps.membership-token.outputs.token }}
           USERS_JSON: ${{ needs.extract-codeowners-users.outputs.users }}
           TEAMS_JSON: ${{ needs.extract-codeowners-users.outputs.teams }}
         run: |
@@ -276,7 +270,7 @@ jobs:
         uses: ./ci-templates/.github/actions/check-nvidia-sso
         with:
           username: ${{ matrix.username }}
-          github_token: ${{ secrets.ROSTER_TOKEN || secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
+          github_token: ${{ secrets.ROSTER_TOKEN }}
 
       # jq rather than an expression index, which would ignore the login's case.
       # A missing or non-boolean answer fails the leg.

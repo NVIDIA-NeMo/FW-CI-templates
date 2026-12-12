@@ -39,6 +39,7 @@ jobs:
             perf
             test
             build
+            deps
             ci
             chore
             revert

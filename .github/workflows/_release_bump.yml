@@ -262,7 +262,7 @@ jobs:
       - name: Request the version bump
         id: writer
         if: ${{ !inputs.validate-only }}
-        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/release-writer/version-bump@bcc30cf149895cae9a7a1ec7383ad8520506df97
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/release-writer/version-bump@ef5bdc50a769fa69c86be05782f8c03233268d38
         with:
           url: ${{ secrets.OIDC_EXCHANGE_URL }}
           release-ref: ${{ inputs.release-ref }}

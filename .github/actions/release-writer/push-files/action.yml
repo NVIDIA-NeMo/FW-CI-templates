@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+name: Release writer push files
+description: Ask the organization's CI-Events release writer to commit the files this job staged and push them to its protected branch
+inputs:
+  url:
+    description: Base URL of the OIDC exchange service, from the OIDC_EXCHANGE_URL secret; the action appends /github/release
+    required: true
+outputs:
+  result:
+    description: pushed, up_to_date when the branch already held the change, or unchanged when nothing was staged
+    value: ${{ steps.push.outputs.result }}
+  commit:
+    description: Branch head after the push; empty when nothing was staged
+    value: ${{ steps.push.outputs.commit }}
+runs:
+  using: composite
+  steps:
+    - name: Request the push
+      id: push
+      shell: bash
+      env:
+        OIDC_EXCHANGE_URL: ${{ inputs.url }}
+      run: python3 -I "$GITHUB_ACTION_PATH/../release_writer.py" push-files

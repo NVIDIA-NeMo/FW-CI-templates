@@ -7,6 +7,10 @@ The first argument names the operation, and each one reproduces the writes of a 
 - ``code-freeze``: the release branch and the version bump PR of ``_code_freeze.yml``.
 - ``version-bump``: the version bump commit, PR and landing of ``_release_bump.yml``.
 - ``publish-release``: the tag and GitHub release of ``_release_finalize.yml``.
+- ``push-files``: the commit and ``git push`` of the files a job staged, as the job's own
+  commit-and-push step made them.
+- ``release-please``: the release PR, tag and GitHub release of
+  ``googleapis/release-please-action``, and the repository's auto-merge of the release PR.
 
 The client requests an OIDC token for the release writer audience and posts it with the
 operation's inputs and repository settings to ``<url>/github/release``. The writer
@@ -22,17 +26,21 @@ appears only in its own ``::add-mask::`` line.
 
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 
 AUDIENCE = "nvidia-nemo-release-writer"
 RELEASE_PATH = "/github/release"
@@ -42,7 +50,7 @@ BACKOFF_SECONDS = (2, 4, 8, 16, 30)
 OIDC_ATTEMPTS = 3
 OIDC_BACKOFF_SECONDS = (1, 2)
 TIMEOUT_SECONDS = 60
-MAX_RESPONSE_BYTES = 65_536
+MAX_RESPONSE_BYTES = 1_048_576
 MAX_OIDC_BYTES = 16_384
 MAX_MESSAGE_CHARS = 1024
 MAX_URL_CHARS = 1024
@@ -79,6 +87,21 @@ LANDINGS = {
 }
 AFTER_FREEZE_STATES = {True: ("planned", "failed"), False: ("succeeded", "failed")}
 NO_PULL_REQUEST = {"number": "", "url": "", "operation": ""}
+GIT_TIMEOUT_SECONDS = 60
+MAX_STAGED_FILES = 100
+STAGED_ENTRY = re.compile(
+    r":(?P<src_mode>[0-7]{6}) (?P<dst_mode>[0-7]{6}) [0-9a-f]{40} (?P<blob>[0-9a-f]{40}) "
+    r"(?P<status>[A-Z])"
+)
+REGULAR_MODES = ("100644", "100755")
+NEW_FILE_MODE = "100644"
+NO_STAGED_CHANGES = "No changes to commit"
+PUSH_LINES = {"up_to_date": "Everything up-to-date", "unchanged": NO_STAGED_CHANGES}
+OUTPUT_NAME = re.compile(r"[A-Za-z0-9_.@/-]{1,200}")
+MAX_OUTPUTS = 200
+OUTPUT_DELIMITER = "ghadelimiter_"
+MERGE_RESULTS = ("merged", "already_merged", "auto_merge_enabled")
+MERGE_RETRY_LINE = "merge not ready (attempt {attempt}); retrying in 5s..."
 
 Reply = tuple[int, bytes]
 Field = tuple[str, str, tuple[str, ...], str]
@@ -100,12 +123,22 @@ class Context:
 
 @dataclass(frozen=True)
 class Outcome:
-    """The log lines, step outputs, step summary lines and late errors of one answer."""
+    """The log lines, step outputs, step summary lines and late errors of one answer.
+
+    ``outputs`` hold single-line values. ``heredoc_outputs`` may span lines and are
+    written in the runner's ``name<<delimiter`` form.
+    """
 
     lines: tuple[str, ...]
     outputs: dict[str, str]
     summary: tuple[str, ...] = ()
     errors: tuple[str, ...] = ()
+    heredoc_outputs: Mapping[str, str] = dataclass_field(default_factory=dict)
+
+
+def never_idle(request: dict) -> Outcome | None:
+    """Report that every request is sent: there is never a reason to skip it."""
+    return None
 
 
 @dataclass(frozen=True)
@@ -115,6 +148,9 @@ class Operation:
     Each field is ``(section, name, variables, kind)``. ``variables`` names the step
     environment variables the field is read from, and ``kind`` selects the reader.
     ``fixed`` holds ``(section, name, value)`` entries every request carries as is.
+    ``idle`` returns the step result of a request that has nothing to do, which is then
+    not sent, or ``None``. ``resumed_note`` adds the "resumed" sentence to the first
+    line; an operation the writer performs once per run attempt leaves it out.
     """
 
     name: str
@@ -122,6 +158,8 @@ class Operation:
     fields: tuple[Field, ...]
     result: Callable[[dict, Context], Outcome]
     fixed: tuple[tuple[str, str, object], ...] = ()
+    idle: Callable[[dict], Outcome | None] = never_idle
+    resumed_note: bool = True
 
     @property
     def variables(self) -> tuple[str, ...]:
@@ -330,17 +368,146 @@ def release_notes(payload_file: str) -> str:
     return body
 
 
-def field_value(kind: str, variables: tuple[str, ...], environ: Mapping[str, str]):
-    """Read one request field from its step environment variables.
+def git(*arguments: str) -> bytes:
+    """Run one git command in the job's checkout and return its standard output.
 
     Args:
-        kind: ``text``, ``flag``, ``targets`` or ``notes``.
+        arguments: The git arguments.
+
+    Returns:
+        The command's standard output.
+
+    Raises:
+        ActionError: git is missing, timed out or failed.
+    """
+    try:
+        completed = subprocess.run(
+            ["git", *arguments],
+            capture_output=True,
+            timeout=GIT_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise ActionError("git could not read the job's checkout.") from None
+    if completed.returncode != 0:
+        raise ActionError(
+            f"git {arguments[0]} failed; run this action in the job's checkout."
+        )
+    return completed.stdout
+
+
+def head_commit() -> str:
+    """Return the full SHA of the checked-out commit the staged changes build on."""
+    sha = (
+        git("rev-parse", "--verify", "HEAD^{commit}").decode("ascii", "replace").strip()
+    )
+    if not SHA_SHAPE.fullmatch(sha):
+        raise ActionError("git rev-parse did not name the checked-out commit.")
+    return sha
+
+
+def staged_entries(raw: bytes) -> list[tuple[re.Match, str]]:
+    """Split ``git diff --cached --raw -z`` output into its entries and paths.
+
+    Args:
+        raw: The NUL-separated output: a header, then its path, per entry.
+
+    Returns:
+        Each entry's parsed header and its path.
+
+    Raises:
+        ActionError: The output is not a list of raw entries with UTF-8 paths.
+    """
+    fields = raw.split(b"\0")
+    if fields[-1] == b"":
+        fields.pop()
+    if len(fields) % 2:
+        raise ActionError("git diff returned output the action cannot read.")
+    entries = []
+    for header, path in zip(fields[0::2], fields[1::2]):
+        match = STAGED_ENTRY.fullmatch(header.decode("ascii", "replace"))
+        if match is None:
+            raise ActionError("git diff returned an entry the action cannot read.")
+        try:
+            entries.append((match, path.decode("utf-8")))
+        except UnicodeDecodeError:
+            raise ActionError("A staged path is not valid UTF-8.") from None
+    return entries
+
+
+def staged_file(entry: re.Match, path: str) -> dict:
+    """Describe one staged change the way the writer pushes it.
+
+    A deletion has ``null`` content. An added file must be a regular ``100644`` file,
+    and a modified one must keep its regular mode, because the writer keeps the mode
+    it finds and gives a new file ``100644``.
+
+    Args:
+        entry: The parsed raw diff header.
+        path: The staged path.
+
+    Returns:
+        The ``path`` and the base64 of its exact staged bytes, or ``null``.
+
+    Raises:
+        ActionError: The change is not an addition, modification or deletion of a
+            regular file whose mode the writer reproduces.
+    """
+    status = entry["status"]
+    if status == "D":
+        return {"path": path, "content": None}
+    if status not in ("A", "M"):
+        raise ActionError(
+            f"{path} is staged as {status}; the release writer pushes only added, "
+            "modified and deleted files."
+        )
+    mode = NEW_FILE_MODE if status == "A" else entry["src_mode"]
+    if entry["dst_mode"] != mode or mode not in REGULAR_MODES:
+        raise ActionError(
+            f"{path} is not a regular file with the mode the release writer keeps."
+        )
+    content = git("cat-file", "blob", entry["blob"])
+    return {"path": path, "content": base64.b64encode(content).decode("ascii")}
+
+
+def staged_files() -> list[dict]:
+    """Read every change staged against ``HEAD``, as ``git commit`` would record it.
+
+    Returns:
+        One entry per staged path: its base64 content, or ``null`` for a deletion.
+
+    Raises:
+        ActionError: git failed, more than ``MAX_STAGED_FILES`` paths are staged, or a
+            change is one the writer cannot reproduce.
+    """
+    raw = git(
+        "diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", "HEAD", "--"
+    )
+    entries = staged_entries(raw)
+    if len(entries) > MAX_STAGED_FILES:
+        raise ActionError(
+            f"More than {MAX_STAGED_FILES} files are staged; the release writer "
+            "pushes at most that many."
+        )
+    return [staged_file(entry, path) for entry, path in entries]
+
+
+def field_value(kind: str, variables: tuple[str, ...], environ: Mapping[str, str]):
+    """Read one request field from its step environment variables or the job's checkout.
+
+    Args:
+        kind: ``text``, ``flag``, ``targets`` or ``notes``; or ``head`` and ``staged``,
+            which read the checkout's commit and staged changes instead.
         variables: The variables the field is read from, in the reader's order.
         environ: The step environment.
 
     Returns:
         The field value for the request body.
     """
+    if kind == "head":
+        return head_commit()
+    if kind == "staged":
+        return staged_files()
     values = [environ.get(name, "") for name in variables]
     if kind == "flag":
         return flag(variables[0], values[0])
@@ -623,13 +790,16 @@ def pull_request_fields(pull: object, server: str, repository: str) -> dict[str,
     return {"number": number, "url": url, "operation": pull["operation"]}
 
 
-def answered_line(body: dict, request: dict, noun: str) -> str:
+def answered_line(
+    body: dict, request: dict, noun: str, resumed_note: bool = True
+) -> str:
     """Check the answer's state against the request and describe what the writer did.
 
     Args:
         body: The 200 body.
         request: The request body without the OIDC token.
         noun: What the operation produces, for example ``freeze``.
+        resumed_note: Whether to say that the writer resumed an earlier request.
 
     Returns:
         The first log line.
@@ -646,7 +816,9 @@ def answered_line(body: dict, request: dict, noun: str) -> str:
             f"not {expected} (request_id={request_id})."
         )
     resumed = (
-        " It resumed this run's earlier request." if body.get("resumed") is True else ""
+        " It resumed this run's earlier request."
+        if resumed_note and body.get("resumed") is True
+        else ""
     )
     outcome = "planned" if dry_run else "completed"
     return (
@@ -954,6 +1126,259 @@ def publish_result(body: dict, context: Context) -> Outcome:
     return Outcome((release["url"],), outputs)
 
 
+def nothing_staged(request: dict) -> Outcome | None:
+    """Skip the push when the job staged nothing, as ``git diff --cached --quiet`` did.
+
+    Args:
+        request: The push request without the OIDC token.
+
+    Returns:
+        The no-op result, or ``None`` when there is something to push.
+    """
+    if request["settings"]["files"]:
+        return None
+    return Outcome((NO_STAGED_CHANGES,), {"result": "unchanged", "commit": ""})
+
+
+def is_count(value: object) -> bool:
+    """Report whether a value is a small non-negative integer count."""
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 100
+
+
+def is_number(value: object) -> bool:
+    """Report whether a value is a positive issue or pull request number."""
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def pushed_files(value: object, request: dict) -> bool:
+    """Report whether a value lists distinct paths the request sent."""
+    sent = {entry["path"] for entry in request["settings"]["files"]}
+    return (
+        isinstance(value, list)
+        and all(isinstance(path, str) and path in sent for path in value)
+        and len(set(value)) == len(value)
+    )
+
+
+def push_commit(push: dict, result: str) -> str:
+    """Return the branch head a push reports: a SHA, or empty when nothing changed.
+
+    Args:
+        push: The ``push`` object.
+        result: Its validated ``result``.
+
+    Returns:
+        The commit, empty for ``unchanged``.
+
+    Raises:
+        ActionError: The commit does not fit the result.
+    """
+    commit = push.get("commit")
+    if result == "unchanged" and commit is None:
+        return ""
+    if result != "unchanged" and is_sha(commit):
+        return commit
+    raise ActionError("The release writer returned an invalid commit.")
+
+
+def push_result(body: dict, context: Context) -> Outcome:
+    """Check the writer's push of the staged files and derive its lines and outputs.
+
+    Args:
+        body: The 200 body.
+        context: The request and this run's repository.
+
+    Returns:
+        One line naming the pushed commit, or git's no-op line, and the ``result`` and
+        ``commit`` outputs.
+
+    Raises:
+        ActionError: The answer names another base commit or files, or is invalid.
+    """
+    request = context.request
+    plan = checked(body.get("plan"), {"branch": is_branch}, "plan")
+    push = checked(
+        body.get("push"),
+        {
+            "result": lambda value: value in ("pushed", *PUSH_LINES),
+            "base_sha": lambda value: value == request["settings"]["base_sha"],
+            "rebased": lambda value: isinstance(value, bool),
+            "files": lambda value: pushed_files(value, request),
+        },
+        "push",
+    )
+    result = push["result"]
+    commit = push_commit(body["push"], result)
+    if push["rebased"] and result != "pushed":
+        raise ActionError("The release writer returned an invalid rebased.")
+    line = PUSH_LINES.get(result, f"Pushed {commit} to {plan['branch']}.")
+    if push["rebased"]:
+        line += f" It rebased onto {plan['branch']} first."
+    return Outcome((line,), {"result": result, "commit": commit})
+
+
+def output_values(value: object) -> dict[str, str]:
+    """Validate release-please's step outputs before they are set again.
+
+    Args:
+        value: The ``outputs`` object, each name mapped to the text the action set.
+
+    Returns:
+        The outputs.
+
+    Raises:
+        ActionError: The object is too large, or a name or value is invalid.
+    """
+    if not isinstance(value, dict) or len(value) > MAX_OUTPUTS:
+        raise ActionError("The release writer returned invalid release-please outputs.")
+    for name, text in value.items():
+        if not OUTPUT_NAME.fullmatch(name) or not isinstance(text, str):
+            raise ActionError(
+                "The release writer returned an invalid release-please output."
+            )
+    return dict(value)
+
+
+def json_output(outputs: dict[str, str], name: str) -> object:
+    """Decode one release-please output that holds JSON, or fail naming it."""
+    try:
+        return json.loads(outputs.get(name, ""))
+    except (ValueError, RecursionError):
+        raise ActionError(f"The release writer returned an invalid {name}.") from None
+
+
+def release_line(outputs: dict[str, str], prefix: str, context: Context) -> str:
+    """Describe one GitHub release from its ``<path>--`` prefixed outputs.
+
+    Args:
+        outputs: The release-please outputs.
+        prefix: Empty for the root path, otherwise ``<path>--``.
+        context: The request and this run's repository.
+
+    Returns:
+        ``Created release <tag>: <url>``.
+
+    Raises:
+        ActionError: The tag or URL is invalid or names another repository.
+    """
+    tag, url = outputs.get(f"{prefix}tag_name"), outputs.get(f"{prefix}html_url")
+    releases = f"{context.server}/{context.repository}/releases/"
+    if not is_line(tag) or not is_url_line(url) or not url.startswith(releases):
+        raise ActionError("The release writer returned an invalid GitHub release.")
+    return f"Created release {tag}: {url}"
+
+
+def released_lines(outputs: dict[str, str], context: Context) -> list[str]:
+    """Describe each GitHub release release-please created, path by path.
+
+    Args:
+        outputs: The release-please outputs.
+        context: The request and this run's repository.
+
+    Returns:
+        One line per released path; none when ``releases_created`` is not ``true``.
+    """
+    if outputs.get("releases_created") != "true":
+        return []
+    paths = json_output(outputs, "paths_released")
+    if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+        raise ActionError("The release writer returned an invalid paths_released.")
+    return [
+        release_line(outputs, "" if path == "." else f"{path}--", context)
+        for path in paths
+    ]
+
+
+def release_pull_request(outputs: dict[str, str]) -> dict | None:
+    """Return the release PR release-please created or updated, as its ``pr`` names it.
+
+    Args:
+        outputs: The release-please outputs.
+
+    Returns:
+        The PR's number and branches, or ``None`` when ``prs_created`` is not ``true``.
+    """
+    if outputs.get("prs_created") != "true":
+        return None
+    checks = {
+        "number": is_number,
+        "headBranchName": is_branch,
+        "baseBranchName": is_branch,
+    }
+    return checked(json_output(outputs, "pr"), checks, "release pull request")
+
+
+def merge_lines(merge: object, pull: dict | None, context: Context) -> list[str]:
+    """Check the writer's auto-merge of the release PR and print today's merge step lines.
+
+    Args:
+        merge: The ``merge`` object, or ``None`` when the repository does not auto-merge.
+        pull: The release PR, or ``None`` when release-please reported none.
+        context: The request and this run's repository.
+
+    Returns:
+        ``auto-merging release PR #N``, one retry line per failed attempt, and gh's
+        warning when the PR was already merged.
+
+    Raises:
+        ActionError: The merge names another PR or is invalid.
+    """
+    if merge is None:
+        return []
+    if pull is None:
+        raise ActionError("The release writer merged a release PR it did not report.")
+    number = pull["number"]
+    merged = checked(
+        merge,
+        {
+            "number": lambda value: value == number,
+            "result": lambda value: value in MERGE_RESULTS,
+            "failed_attempts": is_count,
+        },
+        "merge",
+    )
+    lines = [f"auto-merging release PR #{number}"]
+    lines += [
+        MERGE_RETRY_LINE.format(attempt=attempt)
+        for attempt in range(1, merged["failed_attempts"] + 1)
+    ]
+    if merged["result"] == "already_merged":
+        lines.append(f"! Pull request {context.repository}#{number} was already merged")
+    return lines
+
+
+def release_please_result(body: dict, context: Context) -> Outcome:
+    """Derive the release-please run's lines and set every output the action set.
+
+    Args:
+        body: The 200 body.
+        context: The request and this run's repository.
+
+    Returns:
+        A line per GitHub release and for the release PR, the auto-merge lines, and the
+        action's outputs, set again in the multi-line form.
+
+    Raises:
+        ActionError: The answer holds an invalid output, release, PR or merge.
+    """
+    checked(body.get("plan"), {"branch": is_branch}, "plan")
+    run = checked(
+        body.get("release_please"),
+        {"outputs": lambda value: isinstance(value, dict)},
+        "release-please run",
+    )
+    outputs = output_values(run["outputs"])
+    pull = release_pull_request(outputs)
+    lines = released_lines(outputs, context)
+    if pull is not None:
+        lines.append(
+            f"Release pull request #{pull['number']} "
+            f"({pull['headBranchName']} => {pull['baseBranchName']})"
+        )
+    lines += merge_lines(body.get("merge"), pull, context)
+    return Outcome(tuple(lines), {}, heredoc_outputs=outputs)
+
+
 OPERATIONS = {
     "code-freeze": Operation(
         name="code_freeze",
@@ -1006,6 +1431,26 @@ OPERATIONS = {
         result=publish_result,
         fixed=(("inputs", "dry_run", False),),
     ),
+    "push-files": Operation(
+        name="push_files",
+        noun="push",
+        fields=(
+            ("settings", "base_sha", (), "head"),
+            ("settings", "files", (), "staged"),
+        ),
+        result=push_result,
+        fixed=(("inputs", "dry_run", False),),
+        idle=nothing_staged,
+        resumed_note=False,
+    ),
+    "release-please": Operation(
+        name="release_please",
+        noun="release-please run",
+        fields=(),
+        result=release_please_result,
+        fixed=(("inputs", "dry_run", False),),
+        resumed_note=False,
+    ),
 }
 
 
@@ -1016,11 +1461,68 @@ def write_outputs(path: str, values: Mapping[str, str]) -> None:
             output.write(f"{name}={value}\n")
 
 
+def write_heredoc_outputs(path: str, values: Mapping[str, str]) -> None:
+    """Append step outputs in the runner's ``name<<delimiter`` form, one random delimiter each.
+
+    Args:
+        path: The ``GITHUB_OUTPUT`` file.
+        values: The outputs; values may span lines.
+
+    Raises:
+        ActionError: A value holds its delimiter, which a random one never should.
+    """
+    if not values:
+        return
+    with open(path, "a", encoding="utf-8") as output:
+        for name, value in values.items():
+            delimiter = f"{OUTPUT_DELIMITER}{uuid.uuid4()}"
+            if delimiter in value:
+                raise ActionError(f"The output {name} holds its own delimiter.")
+            output.write(f"{name}<<{delimiter}\n{value}\n{delimiter}\n")
+
+
 def write_summary(path: str, lines: tuple[str, ...]) -> None:
     """Append lines to the step summary."""
     with open(path, "a", encoding="utf-8") as step_summary:
         for line in lines:
             step_summary.write(f"{line}\n")
+
+
+def requested_outcome(
+    operation: Operation,
+    request: dict,
+    context: Context,
+    url: str,
+    environ: Mapping[str, str],
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> Outcome:
+    """Post the request until the writer answers, and turn its 200 into the step result.
+
+    Args:
+        operation: The writer operation.
+        request: The request body without the OIDC token.
+        context: The request and this run's repository.
+        url: The release endpoint.
+        environ: The step environment.
+        sleep: Waits between attempts.
+        clock: Returns monotonic seconds.
+
+    Returns:
+        The operation's result, its lines led by the line naming what the writer did.
+
+    Raises:
+        ActionError: The writer refused or gave no valid answer in time.
+    """
+    status, raw = post_until_answered(
+        url, request, operation.noun, environ, sleep, clock
+    )
+    if status != 200:
+        raise refusal(status, raw, context.hostname)
+    body = json_object(raw)
+    header = answered_line(body, request, operation.noun, operation.resumed_note)
+    outcome = operation.result(body, context)
+    return replace(outcome, lines=(header, *outcome.lines))
 
 
 def run_operation(
@@ -1030,6 +1532,8 @@ def run_operation(
     clock: Callable[[], float] = time.monotonic,
 ) -> tuple[str, ...]:
     """Request the operation, then print today's lines and set the step outputs.
+
+    An operation whose request has nothing to do sets its result without a request.
 
     Args:
         operation: The writer operation.
@@ -1052,17 +1556,14 @@ def run_operation(
         raise ActionError("GITHUB_REPOSITORY is not an owner/name repository slug.")
     server = (environ.get("GITHUB_SERVER_URL") or DEFAULT_SERVER_URL).rstrip("/")
     output_path = required(environ, "GITHUB_OUTPUT")
-    status, raw = post_until_answered(
-        url, request, operation.noun, environ, sleep, clock
+    context = Context(request, repository, server, hostname)
+    outcome = operation.idle(request) or requested_outcome(
+        operation, request, context, url, environ, sleep, clock
     )
-    if status != 200:
-        raise refusal(status, raw, hostname)
-    body = json_object(raw)
-    header = answered_line(body, request, operation.noun)
-    outcome = operation.result(body, Context(request, repository, server, hostname))
-    for line in (header, *outcome.lines):
+    for line in outcome.lines:
         say(line)
     write_outputs(output_path, outcome.outputs)
+    write_heredoc_outputs(output_path, outcome.heredoc_outputs)
     if outcome.summary:
         write_summary(required(environ, "GITHUB_STEP_SUMMARY"), outcome.summary)
     return outcome.errors

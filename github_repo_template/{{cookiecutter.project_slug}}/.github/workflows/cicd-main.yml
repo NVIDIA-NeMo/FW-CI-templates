@@ -30,17 +30,8 @@ permissions:
 
 jobs:
 
-  cicd-wait-in-queue:
-    runs-on: ubuntu-latest
-    environment: test
-    steps:
-      - name: Running CI tests
-        run: |
-          echo "Running CI tests"
-
   cicd-container-build:
     uses: ./.github/workflows/_build_container.yml
-    needs: cicd-wait-in-queue
     with:
       image-name: {{cookiecutter.package_name}}
       dockerfile: docker/Dockerfile.ci

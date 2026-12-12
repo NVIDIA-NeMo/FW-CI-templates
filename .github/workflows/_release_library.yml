@@ -277,11 +277,14 @@ on:
 permissions:
   contents: write
   pull-requests: write
-  id-token: write
 
 jobs:
   bump:
     uses: ./.github/workflows/_release_bump.yml
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
     with:
       release-ref: ${{ inputs.release-ref }}
       validate-only: ${{ inputs.validate-only }}
@@ -330,6 +333,10 @@ jobs:
   finalize:
     needs: [bump, build-test-publish-wheel]
     uses: ./.github/workflows/_release_finalize.yml
+    permissions:
+      contents: write
+      pull-requests: read
+      id-token: write
     if: |
       (
         success() || !failure()

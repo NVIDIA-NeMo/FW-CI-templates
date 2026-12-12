@@ -20,7 +20,9 @@ name: "Release: finalize (GH release + docs + notify)"
 # caller its policy names: the caller's release workflow on its protected
 # branch, pinning this workflow by commit SHA, in the named environment.
 # Rehearsals render the release payload with the job token and send no request.
-# The calling job must grant id-token: write and pull-requests: read.
+# The calling job must grant id-token: write and pull-requests: read. A branch
+# or tag release-ref reaches the writer as the commit this job checks out for
+# it, the commit whose notes it renders.
 
 defaults:
   run:
@@ -289,12 +291,26 @@ jobs:
                   )
           echo -E "$PAYLOAD" > payload.txt
 
+      - name: Resolve release-ref to a commit
+        id: release-commit
+        if: ${{ !inputs.validate-only && !inputs.dry-run }}
+        env:
+          RELEASE_REF: ${{ inputs.release-ref }}
+        run: |
+          if [[ "$RELEASE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            COMMIT="$RELEASE_REF"
+          elif ! COMMIT=$(git -C "$GITHUB_RUN_ID" rev-parse --verify --quiet 'HEAD^{commit}'); then
+            echo "::error::release-ref does not resolve to a commit of $GITHUB_REPOSITORY. Pass a full commit SHA, or a branch or tag that exists."
+            exit 1
+          fi
+          echo "sha=$COMMIT" | tee -a "$GITHUB_OUTPUT"
+
       - name: Request the GitHub release
         if: ${{ !inputs.validate-only && !inputs.dry-run }}
         uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/release-writer/publish-release@ef5bdc50a769fa69c86be05782f8c03233268d38
         with:
           url: ${{ secrets.OIDC_EXCHANGE_URL }}
-          release-ref: ${{ inputs.release-ref }}
+          release-ref: ${{ steps.release-commit.outputs.sha }}
           release-version: ${{ inputs.release-version }}
           library-name: ${{ inputs.library-name }}
           tag-prefix: ${{ inputs.gh-release-tag-prefix }}

@@ -145,10 +145,6 @@ on:
         description: Do not build the package in isolation
         type: boolean
         default: false
-      app-id:
-        required: true
-        description: GitHub App ID for minting the bot token used by bump-next-version.
-        type: string
       root-dir:
         required: false
         description: Navigate into a sub-directory
@@ -237,9 +233,8 @@ on:
       release-branch-pattern:
         required: false
         description: |
-          Branch-protection pattern of the real release branches. The bump job mirrors
-          this rule onto `deploy-release/*` so the rehearsal PR is gated by the same
-          required checks as a real release. Requires the App to have `administration: write`.
+          Branch-protection pattern of the real release branches. The release writer
+          checks a version bump PR left for review against the rule for this pattern.
         type: string
         default: "[rv][0-9].[0-9].[0-9]"
       extra-no-build-isolation-packages:
@@ -259,7 +254,8 @@ on:
         required: false
       SLACK_WEBHOOK_ADMIN:
         required: false
-      BOT_KEY:
+      OIDC_EXCHANGE_URL:
+        description: Base URL of the organization's OIDC exchange service, which also routes release writer requests; validate-only rehearsals need none
         required: false
       AWS_ASSUME_ROLE_ARN:
         required: false
@@ -285,6 +281,10 @@ permissions:
 jobs:
   bump:
     uses: ./.github/workflows/_release_bump.yml
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
     with:
       release-ref: ${{ inputs.release-ref }}
       validate-only: ${{ inputs.validate-only }}
@@ -293,7 +293,6 @@ jobs:
       skip-version-bump: ${{ inputs.skip-version-bump }}
       restrict-to-admins: ${{ inputs.restrict-to-admins }}
       release-branch-pattern: ${{ inputs.release-branch-pattern }}
-      app-id: ${{ inputs.app-id }}
       library-name: ${{ inputs.library-name }}
       bump-targets: ${{ inputs.bump-targets }}
       python-package: ${{ inputs.python-package }}
@@ -334,6 +333,10 @@ jobs:
   finalize:
     needs: [bump, build-test-publish-wheel]
     uses: ./.github/workflows/_release_finalize.yml
+    permissions:
+      contents: write
+      pull-requests: read
+      id-token: write
     if: |
       (
         success() || !failure()
@@ -368,5 +371,4 @@ jobs:
       docs-no-extras: ${{ inputs.docs-no-extras }}
       notify-emails: ${{ inputs.notify-emails }}
       root-dir: ${{ inputs.root-dir }}
-      app-id: ${{ inputs.app-id }}
     secrets: inherit

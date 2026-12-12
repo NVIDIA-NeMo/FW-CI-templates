@@ -230,12 +230,40 @@ protected source branch, pinning `_code_freeze.yml` by commit SHA, in the named 
 - A retry of the same run resumes the same freeze, so it creates no second branch or PR.
 - The run prints the same `version=`, already-points and `Created|Updated pull request` lines
   as the in-repository freeze did. The notification job and its Slack message are unchanged.
+  It announces the freeze whenever the release branch is set, also when a follow-up step the
+  writer ran after the freeze failed.
 
 Validate locally with:
 
 ```sh
 python3 -m pytest -q tests/test_release_writer.py tests/test_code_freeze_workflow.py
 actionlint .github/workflows/_code_freeze.yml .github/workflows/pre-flight.yml
+```
+
+## Releases
+
+`_release_bump.yml`, `_release_finalize.yml` and `_release_library.yml` hold no release
+credential. The same CI-Events release writer, through the
+[release writer actions](.github/actions/release-writer/README.md), commits the version bump and
+publishes the tag and GitHub release.
+
+- The calling `bump` job grants `contents: read` and `id-token: write`. The calling `finalize`
+  job grants `contents: read`, `pull-requests: read` and `id-token: write`. Both pass the
+  `OIDC_EXCHANGE_URL` secret. `_release_library.yml` passes it on.
+- `app-id`, `BOT_KEY` and `RELEASE_APP_PRIVATE_KEY` are gone.
+- A `validate-only` rehearsal computes the bump and renders the release payload locally. It
+  sends no request and needs no secret.
+- A dispatch dry run asks the writer for the bump plan and renders the release payload.
+- A live run asks the writer for the bump, then for the release with the rendered notes.
+- The writer lands the bump directly, or leaves its PR for review, as the repository's grant
+  says. It also decides whether to pin the tag before the release. `release-environment` still
+  only selects the job environment.
+
+Validate locally with:
+
+```sh
+python3 -m pytest -q tests/test_release_writer_bump.py tests/test_release_writer_publish.py \
+  tests/test_release_identity.py tests/test_release_finalize.py
 ```
 
 ## OIDC exchange tokens

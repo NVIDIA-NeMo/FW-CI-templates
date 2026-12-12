@@ -1,15 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
-"""Ask the organization's CI-Events release writer to freeze a release for this run.
+"""Ask the organization's CI-Events release writer to perform one release write for this run.
 
-The client requests an OIDC token for the release writer audience and posts it with
-the freeze inputs and repository settings to ``<url>/github/release``. The writer
-freezes each run at most once and resumes it on a retry. So the client posts again,
-each time with a fresh OIDC token, while the writer answers 202 (still working), 502,
-503 or 504, or the connection fails. It gives up after about ten minutes. Any other
-answer ends the step at once: a 200 prints the lines the in-repository freeze printed
-and sets the step outputs, and a refusal prints the writer's message as an
-``::error::`` line.
+The first argument names the operation, and each one reproduces the writes of a template:
+
+- ``code-freeze``: the release branch and the version bump PR of ``_code_freeze.yml``.
+- ``version-bump``: the version bump commit, PR and landing of ``_release_bump.yml``.
+- ``publish-release``: the tag and GitHub release of ``_release_finalize.yml``.
+
+The client requests an OIDC token for the release writer audience and posts it with the
+operation's inputs and repository settings to ``<url>/github/release``. The writer
+performs each operation at most once per run and resumes it on a retry. So the client
+posts again, each time with a fresh OIDC token, while the writer answers 202 (still
+working), 502, 503 or 504, or the connection fails. It gives up after about ten minutes.
+Any other answer ends the step at once: a 200 prints the lines the template printed and
+sets the step outputs, and a refusal prints the writer's message as an ``::error::`` line.
 
 Actions logs are public. The log never names the writer URL, and each OIDC token
 appears only in its own ``::add-mask::`` line.
@@ -27,10 +32,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 
 AUDIENCE = "nvidia-nemo-release-writer"
 RELEASE_PATH = "/github/release"
-OPERATION = "code_freeze"
 RETRY_STATUSES = frozenset({202, 502, 503, 504})
 DEADLINE_SECONDS = 600
 BACKOFF_SECONDS = (2, 4, 8, 16, 30)
@@ -40,12 +45,14 @@ TIMEOUT_SECONDS = 60
 MAX_RESPONSE_BYTES = 65_536
 MAX_OIDC_BYTES = 16_384
 MAX_MESSAGE_CHARS = 1024
+MAX_URL_CHARS = 1024
 DEFAULT_SERVER_URL = "https://github.com"
 USER_AGENT = "fw-ci-templates-release-writer"
 OIDC_SHAPE = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2}")
 CODE_SHAPE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 SHA_SHAPE = re.compile(r"[0-9a-f]{40}")
 BRANCH_SHAPE = re.compile(r"(?!-)(?!.*(?:\.\.|@\{|//))[^\x00-\x20\x7f~^:?*\[\\]{1,255}")
+PULL_REQUEST_DERIVED = re.compile(r"[0-9]+/(?:merge|head)|pull-request/[0-9]+")
 REPOSITORY_SHAPE = re.compile(
     r"[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}"
 )
@@ -55,25 +62,71 @@ MISSING_OIDC = (
     "for a reusable workflow, to the calling job."
 )
 ALREADY_AT_CUTOFF = "The release branch already points to the verified cutoff."
-FIELDS = (
-    ("inputs", "release_type", "RELEASE_TYPE", "text"),
-    ("inputs", "freeze_commit", "FREEZE_COMMIT", "text"),
-    ("inputs", "dry_run", "DRY_RUN", "flag"),
-    ("settings", "library_name", "LIBRARY_NAME", "text"),
-    ("settings", "python_package", "PYTHON_PACKAGE", "text"),
-    ("settings", "has_src_dir", "HAS_SRC_DIR", "flag"),
-    ("settings", "freeze_source_branch", "FREEZE_SOURCE_BRANCH", "text"),
-    ("settings", "packaging", "PACKAGING", "text"),
-    ("settings", "release_branch_prefix", "RELEASE_BRANCH_PREFIX", "text"),
-    ("settings", "next_pre_release", "NEXT_PRE_RELEASE", "text"),
-    ("settings", "next_dev", "NEXT_DEV", "text"),
+MOVED_TO_CUTOFF = "The existing release branch was moved to the verified cutoff."
+BRANCH_RESULTS = {
+    "created": (),
+    "exists_at_cutoff": (ALREADY_AT_CUTOFF,),
+    "moved": (MOVED_TO_CUTOFF,),
+}
+INVALID_TARGETS = (
+    "bump-targets must be a JSON array of objects with python-package and src-dir "
+    "strings."
 )
+LANDINGS = {
+    "fast_forward": "fast-forward",
+    "merge": "merge commit",
+    "up_to_date": "already up to date",
+}
+AFTER_FREEZE_STATES = {True: ("planned", "failed"), False: ("succeeded", "failed")}
+NO_PULL_REQUEST = {"number": "", "url": "", "operation": ""}
 
 Reply = tuple[int, bytes]
+Field = tuple[str, str, tuple[str, ...], str]
 
 
 class ActionError(Exception):
     """A failure whose message names no URL or token and is safe to print."""
+
+
+@dataclass(frozen=True)
+class Context:
+    """What a 200 answer is checked against: the request and this run's repository."""
+
+    request: dict
+    repository: str
+    server: str
+    hostname: str
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """The log lines, step outputs, step summary lines and late errors of one answer."""
+
+    lines: tuple[str, ...]
+    outputs: dict[str, str]
+    summary: tuple[str, ...] = ()
+    errors: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Operation:
+    """One writer operation: its request fields and how its answer becomes the step result.
+
+    Each field is ``(section, name, variables, kind)``. ``variables`` names the step
+    environment variables the field is read from, and ``kind`` selects the reader.
+    ``fixed`` holds ``(section, name, value)`` entries every request carries as is.
+    """
+
+    name: str
+    noun: str
+    fields: tuple[Field, ...]
+    result: Callable[[dict, Context], Outcome]
+    fixed: tuple[tuple[str, str, object], ...] = ()
+
+    @property
+    def variables(self) -> tuple[str, ...]:
+        """Return every step environment variable the request is built from."""
+        return tuple(name for _, _, names, _ in self.fields for name in names)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -133,6 +186,11 @@ def code(value: object) -> str:
 def is_line(value: object, limit: int = 255) -> bool:
     """Report whether a value is one printable line of 1 to ``limit`` characters."""
     return isinstance(value, str) and 0 < len(value) <= limit and value.isprintable()
+
+
+def is_url_line(value: object) -> bool:
+    """Report whether a value is one printable line short enough for a URL."""
+    return is_line(value, MAX_URL_CHARS)
 
 
 def is_sha(value: object) -> bool:
@@ -207,22 +265,110 @@ def flag(variable: str, value: str) -> bool:
     return value == "true"
 
 
-def freeze_request(environ: Mapping[str, str]) -> dict:
+def bump_targets(targets: str, python_package: str, has_src_dir: str) -> list[dict]:
+    """Resolve the bump targets the way ``_release_bump.yml`` resolves them.
+
+    Args:
+        targets: The ``bump-targets`` input: empty, or a JSON array of
+            ``{"python-package", "src-dir"}`` objects.
+        python_package: The single-target ``python-package`` input.
+        has_src_dir: The single-target ``has-src-dir`` input, ``true`` or ``false``.
+
+    Returns:
+        The writer's ``[{"python_package", "src_dir"}]`` list; without ``bump-targets``
+        one target from ``python-package``, under ``src/`` when ``has-src-dir`` is true.
+
+    Raises:
+        ActionError: A boolean is invalid, or ``bump-targets`` is not a non-empty array
+            of objects whose two fields are strings.
+    """
+    under_src = flag("HAS_SRC_DIR", has_src_dir)
+    if not targets:
+        return [
+            {"python_package": python_package, "src_dir": "src/" if under_src else ""}
+        ]
+    try:
+        parsed = json.loads(targets)
+    except (ValueError, RecursionError):
+        raise ActionError(INVALID_TARGETS) from None
+    if not isinstance(parsed, list) or not parsed:
+        raise ActionError(INVALID_TARGETS)
+    resolved = []
+    for target in parsed:
+        fields = target if isinstance(target, dict) else {}
+        package, src_dir = fields.get("python-package"), fields.get("src-dir")
+        if not isinstance(package, str) or not isinstance(src_dir, str):
+            raise ActionError(INVALID_TARGETS)
+        resolved.append({"python_package": package, "src_dir": src_dir})
+    return resolved
+
+
+def release_notes(payload_file: str) -> str:
+    """Read the release body from the payload file ``_release_finalize.yml`` renders.
+
+    Args:
+        payload_file: Path of the rendered ``payload.txt``.
+
+    Returns:
+        The payload's ``body``.
+
+    Raises:
+        ActionError: The file cannot be read or holds no string ``body``.
+    """
+    if not payload_file:
+        raise ActionError("payload-file is empty. Pass the rendered release payload.")
+    try:
+        with open(payload_file, encoding="utf-8") as payload:
+            document = json.load(payload)
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        raise ActionError(
+            "payload-file is not a readable JSON release payload."
+        ) from None
+    body = document.get("body") if isinstance(document, dict) else None
+    if not isinstance(body, str):
+        raise ActionError("payload-file has no release notes body.")
+    return body
+
+
+def field_value(kind: str, variables: tuple[str, ...], environ: Mapping[str, str]):
+    """Read one request field from its step environment variables.
+
+    Args:
+        kind: ``text``, ``flag``, ``targets`` or ``notes``.
+        variables: The variables the field is read from, in the reader's order.
+        environ: The step environment.
+
+    Returns:
+        The field value for the request body.
+    """
+    values = [environ.get(name, "") for name in variables]
+    if kind == "flag":
+        return flag(variables[0], values[0])
+    if kind == "targets":
+        return bump_targets(*values)
+    if kind == "notes":
+        return release_notes(values[0])
+    return values[0]
+
+
+def build_request(operation: Operation, environ: Mapping[str, str]) -> dict:
     """Build the request body, without the OIDC token, from the step environment.
 
     Args:
+        operation: The writer operation.
         environ: The step environment, with each action input in its own variable.
 
     Returns:
         The operation with its ``inputs`` and ``settings`` objects.
 
     Raises:
-        ActionError: A boolean input is neither ``true`` nor ``false``.
+        ActionError: An input is invalid.
     """
-    request: dict = {"operation": OPERATION, "inputs": {}, "settings": {}}
-    for section, field, variable, kind in FIELDS:
-        raw = environ.get(variable, "")
-        request[section][field] = flag(variable, raw) if kind == "flag" else raw
+    request: dict = {"operation": operation.name, "inputs": {}, "settings": {}}
+    for section, name, variables, kind in operation.fields:
+        request[section][name] = field_value(kind, variables, environ)
+    for section, name, value in operation.fixed:
+        request[section][name] = value
     return request
 
 
@@ -321,6 +467,7 @@ def backoff(attempt: int) -> int:
 def post_until_answered(
     url: str,
     request: dict,
+    noun: str,
     environ: Mapping[str, str],
     sleep: Callable[[float], None],
     clock: Callable[[], float],
@@ -330,6 +477,7 @@ def post_until_answered(
     Args:
         url: The release endpoint.
         request: The body without the OIDC token.
+        noun: What the operation produces, for example ``freeze``.
         environ: The step environment.
         sleep: Waits between attempts.
         clock: Returns monotonic seconds.
@@ -347,7 +495,7 @@ def post_until_answered(
         attempt += 1
         token = oidc_token(environ, sleep)
         body = json.dumps(
-            {"id_token": token, **request}, separators=(",", ":")
+            {"id_token": token, **request}, separators=(",", ":"), ensure_ascii=False
         ).encode()
         status = 0
         try:
@@ -363,11 +511,11 @@ def post_until_answered(
             raise ActionError(
                 "The release writer did not finish within "
                 f"{DEADLINE_SECONDS // 60} minutes (last attempt: {detail}). "
-                "Re-run the job to resume the same freeze."
+                f"Re-run the job to resume the same {noun}."
             )
         if status == 202:
             say(
-                f"The release writer is still working on this freeze ({detail}); "
+                f"The release writer is still working on this {noun} ({detail}); "
                 f"asking again in {delay} s."
             )
         else:
@@ -378,12 +526,17 @@ def post_until_answered(
         sleep(delay)
 
 
+def safe_message(value: object, hostname: str) -> bool:
+    """Report whether a writer message is one printable line that never names its host."""
+    return is_line(value, MAX_MESSAGE_CHARS) and hostname.lower() not in value.lower()
+
+
 def refusal(status: int, raw: bytes, hostname: str) -> ActionError:
     """Turn a final non-200 reply into the writer's message, or into its codes.
 
-    The writer repeats the in-repository freeze's error text in ``message`` next to
-    its ``error`` code. The message is printed only with a valid code, as one printable
-    line that does not name the writer host; a gateway reply has no code.
+    The writer repeats the template's error text in ``message`` next to its ``error``
+    code. The message is printed only with a valid code, as one printable line that
+    does not name the writer host; a gateway reply has no code.
 
     Args:
         status: The HTTP status.
@@ -396,29 +549,47 @@ def refusal(status: int, raw: bytes, hostname: str) -> ActionError:
     described = summary(status, raw)
     body = json_object(raw)
     message = body.get("message")
-    if (
-        code(body.get("error")) != "<invalid>"
-        and is_line(message, MAX_MESSAGE_CHARS)
-        and hostname.lower() not in message.lower()
-    ):
+    if code(body.get("error")) != "<invalid>" and safe_message(message, hostname):
         say(f"The release writer refused the request: {described}.")
         return ActionError(message)
     return ActionError(f"The release writer refused the request: {described}.")
 
 
-def pull_request_fields(pull: object, server: str, repository: str) -> dict[str, str]:
-    """Validate the bump pull request the writer reports, or fail.
+def checked(
+    value: object, checks: Mapping[str, Callable[[object], bool]], name: str
+) -> dict:
+    """Validate the named fields of one answer object, or fail naming the bad field.
 
     Args:
-        pull: The ``bump.pull_request`` value; ``None`` means the bump needed no PR.
+        value: The answer object, for example ``plan``.
+        checks: A validator per required field.
+        name: How the error names a missing object.
+
+    Returns:
+        The validated fields.
+
+    Raises:
+        ActionError: The object is missing or a field is invalid.
+    """
+    if not isinstance(value, dict):
+        raise ActionError(f"The release writer returned no {name}.")
+    for field, check in checks.items():
+        if not check(value.get(field)):
+            raise ActionError(f"The release writer returned an invalid {field}.")
+    return {field: value[field] for field in checks}
+
+
+def pull_request_link(pull: object, server: str, repository: str) -> tuple[str, str]:
+    """Validate a reported pull request's number and URL, or fail.
+
+    Args:
+        pull: The ``pull_request`` object.
         server: The GitHub server URL.
         repository: This run's ``owner/name``.
 
     Returns:
-        The pull request number, URL and operation, or empty values without a PR.
+        The pull request number and URL.
     """
-    if pull is None:
-        return {"number": "", "url": "", "operation": ""}
     if not isinstance(pull, dict):
         raise ActionError("The release writer returned an invalid pull request.")
     number = pull.get("number")
@@ -428,87 +599,44 @@ def pull_request_fields(pull: object, server: str, repository: str) -> dict[str,
         raise ActionError(
             "The release writer returned a pull request URL for another repository."
         )
+    return str(number), pull["url"]
+
+
+def pull_request_fields(pull: object, server: str, repository: str) -> dict[str, str]:
+    """Validate a freeze pull request, or fail.
+
+    Args:
+        pull: The ``pull_request`` value; ``None`` means the step needed no PR.
+        server: The GitHub server URL.
+        repository: This run's ``owner/name``.
+
+    Returns:
+        The pull request number, URL and operation, or empty values without a PR.
+    """
+    if pull is None:
+        return dict(NO_PULL_REQUEST)
+    number, url = pull_request_link(pull, server, repository)
     if pull.get("operation") not in ("created", "updated"):
         raise ActionError(
             "The release writer returned an invalid pull request operation."
         )
-    return {"number": str(number), "url": pull["url"], "operation": pull["operation"]}
+    return {"number": number, "url": url, "operation": pull["operation"]}
 
 
-def plan_fields(plan: object) -> dict[str, str]:
-    """Validate the planned branch, cutoff, next version and bump branch, or fail."""
-    if not isinstance(plan, dict):
-        raise ActionError("The release writer returned no plan.")
-    checks = {
-        "release_branch": is_branch,
-        "cutoff": is_sha,
-        "next_version": is_line,
-        "bump_branch": is_branch,
-    }
-    for name, check in checks.items():
-        if not check(plan.get(name)):
-            raise ActionError(f"The release writer returned an invalid {name}.")
-    return {name: plan[name] for name in checks}
-
-
-def live_effects(
-    body: dict, plan: dict[str, str], request: dict, repository: str, server: str
-) -> tuple[list[str], dict[str, str]]:
-    """Check a live freeze's branch and bump results and derive today's lines for them.
+def answered_line(body: dict, request: dict, noun: str) -> str:
+    """Check the answer's state against the request and describe what the writer did.
 
     Args:
         body: The 200 body.
-        plan: The validated plan.
         request: The request body without the OIDC token.
-        repository: This run's ``owner/name``.
-        server: The GitHub server URL.
+        noun: What the operation produces, for example ``freeze``.
 
     Returns:
-        The already-points and pull request lines, and the pull request fields.
+        The first log line.
 
     Raises:
-        ActionError: A result is missing or invalid.
+        ActionError: A dry run was not planned, or a live request did not succeed.
     """
-    lines = []
-    branch_result = body.get("release_branch_result")
-    if branch_result not in ("created", "exists_at_cutoff"):
-        raise ActionError(
-            "The release writer returned an invalid release_branch_result."
-        )
-    if branch_result == "exists_at_cutoff":
-        lines.append(ALREADY_AT_CUTOFF)
-    bump = body.get("bump")
-    if not isinstance(bump, dict):
-        raise ActionError("The release writer returned no version bump.")
-    pull = pull_request_fields(bump.get("pull_request"), server, repository)
-    if pull["number"]:
-        owner = repository.split("/", 1)[0]
-        base = request["settings"]["freeze_source_branch"]
-        lines.append(
-            f"{pull['operation'].capitalize()} pull request #{pull['number']} "
-            f"({owner}:{plan['bump_branch']} => {base})"
-        )
-    return lines, pull
-
-
-def freeze_result(
-    raw: bytes, request: dict, repository: str, server: str
-) -> tuple[list[str], dict[str, str]]:
-    """Check a 200 answer and derive the log lines and step outputs of today's freeze.
-
-    Args:
-        raw: The 200 body.
-        request: The request body without the OIDC token.
-        repository: This run's ``owner/name``.
-        server: The GitHub server URL.
-
-    Returns:
-        The lines to print and the step outputs.
-
-    Raises:
-        ActionError: The answer does not match the request or holds an invalid value.
-    """
-    body = json_object(raw)
     request_id = code(body.get("request_id"))
     dry_run = request["inputs"]["dry_run"]
     expected = "planned" if dry_run else "succeeded"
@@ -517,19 +645,152 @@ def freeze_result(
             f"The release writer answered state={code(body.get('state'))}, "
             f"not {expected} (request_id={request_id})."
         )
-    plan = plan_fields(body.get("plan"))
     resumed = (
         " It resumed this run's earlier request." if body.get("resumed") is True else ""
     )
     outcome = "planned" if dry_run else "completed"
-    lines = [
-        f"The release writer {outcome} the freeze (request_id={request_id}).{resumed}",
-        f"version={plan['release_branch']}",
-    ]
-    pull = {"number": "", "url": "", "operation": ""}
+    return (
+        f"The release writer {outcome} the {noun} (request_id={request_id}).{resumed}"
+    )
+
+
+def live_effects(
+    body: dict, plan: dict[str, str], context: Context
+) -> tuple[list[str], dict[str, str]]:
+    """Check a live freeze's branch and bump results and derive today's lines for them.
+
+    Args:
+        body: The 200 body.
+        plan: The validated plan.
+        context: The request and this run's repository.
+
+    Returns:
+        The release branch and pull request lines, and the pull request fields.
+
+    Raises:
+        ActionError: A result is missing or invalid.
+    """
+    branch_result = body.get("release_branch_result")
+    if branch_result not in BRANCH_RESULTS:
+        raise ActionError(
+            "The release writer returned an invalid release_branch_result."
+        )
+    lines = list(BRANCH_RESULTS[branch_result])
+    bump = body.get("bump")
+    if not isinstance(bump, dict):
+        raise ActionError("The release writer returned no version bump.")
+    pull = pull_request_fields(
+        bump.get("pull_request"), context.server, context.repository
+    )
+    if pull["number"]:
+        owner = context.repository.split("/", 1)[0]
+        base = context.request["settings"]["freeze_source_branch"]
+        lines.append(
+            f"{pull['operation'].capitalize()} pull request #{pull['number']} "
+            f"({owner}:{plan['bump_branch']} => {base})"
+        )
+    return lines, pull
+
+
+def failed_step(entry: dict, name: str, hostname: str) -> str:
+    """Return the writer's message for a failed follow-up, or its codes without one."""
+    message = entry.get("message")
+    if safe_message(message, hostname):
+        return message
+    codes = " ".join(
+        f"{field}={code(entry[field])}"
+        for field in ("reason", "outcome")
+        if field in entry
+    )
+    return (
+        f"After the freeze, the release writer could not complete {name} "
+        f"({codes or 'no reason given'})."
+    )
+
+
+def after_freeze_results(
+    entries: object, dry_run: bool, context: Context
+) -> tuple[list[str], list[str]]:
+    """Check the follow-up steps the writer ran after the freeze and describe them.
+
+    Args:
+        entries: The ``after_freeze`` list; each entry names its ``step`` and
+            ``state``, and may report a ``pull_request``. A failed entry holds a
+            ``reason`` and either the template's ``message`` or the upstream ``outcome``.
+        dry_run: Whether the freeze was a dry run.
+        context: The request and this run's repository.
+
+    Returns:
+        The lines to print and the error message of each failed step.
+
+    Raises:
+        ActionError: The list or an entry is invalid.
+    """
+    if not isinstance(entries, list):
+        raise ActionError("The release writer returned an invalid after_freeze list.")
+    lines, errors = [], []
+    for entry in entries:
+        name = code(entry.get("step")) if isinstance(entry, dict) else "<invalid>"
+        if name == "<invalid>":
+            raise ActionError(
+                "The release writer returned an invalid after_freeze step."
+            )
+        state = entry.get("state")
+        if state not in AFTER_FREEZE_STATES[dry_run]:
+            raise ActionError(
+                f"The release writer returned an invalid after_freeze state for {name}."
+            )
+        if state == "failed":
+            errors.append(failed_step(entry, name, context.hostname))
+            continue
+        pull = pull_request_fields(
+            entry.get("pull_request"), context.server, context.repository
+        )
+        verb = "planned" if dry_run else "completed"
+        lines.append(f"After the freeze, the release writer {verb} {name}.")
+        if pull["number"]:
+            lines.append(
+                f"{pull['operation'].capitalize()} pull request #{pull['number']} "
+                f"({pull['url']})"
+            )
+    return lines, errors
+
+
+def freeze_result(body: dict, context: Context) -> Outcome:
+    """Derive the freeze's lines and step outputs; a failed follow-up fails late.
+
+    The core outputs are written even when a follow-up step failed, so the
+    announcement still names the frozen branch while the step fails.
+
+    Args:
+        body: The 200 body.
+        context: The request and this run's repository.
+
+    Returns:
+        The lines, outputs and follow-up errors.
+
+    Raises:
+        ActionError: The answer does not match the request or holds an invalid value.
+    """
+    plan = checked(
+        body.get("plan"),
+        {
+            "release_branch": is_branch,
+            "cutoff": is_sha,
+            "next_version": is_line,
+            "bump_branch": is_branch,
+        },
+        "plan",
+    )
+    dry_run = context.request["inputs"]["dry_run"]
+    lines = [f"version={plan['release_branch']}"]
+    pull = dict(NO_PULL_REQUEST)
     if not dry_run:
-        effect_lines, pull = live_effects(body, plan, request, repository, server)
+        effect_lines, pull = live_effects(body, plan, context)
         lines += effect_lines
+    after_lines, errors = after_freeze_results(
+        body.get("after_freeze", []), dry_run, context
+    )
     outputs = {
         "release-branch": plan["release_branch"],
         "cutoff": plan["cutoff"],
@@ -538,7 +799,214 @@ def freeze_result(
         "pull-request-url": pull["url"],
         "pull-request-operation": pull["operation"],
     }
+    return Outcome(tuple(lines + after_lines), outputs, errors=tuple(errors))
+
+
+def bump_branch_lines(planned: str, requested: str) -> list[str]:
+    """Explain the writer's fallback from a PR-derived ref, or fail on another branch.
+
+    Args:
+        planned: The branch the writer bumps.
+        requested: The ``version-bump-branch`` input.
+
+    Returns:
+        The template's fallback warning when the writer fell back, otherwise nothing.
+
+    Raises:
+        ActionError: The writer planned a branch the input does not select.
+    """
+    if planned == requested:
+        return []
+    if PULL_REQUEST_DERIVED.fullmatch(requested):
+        return [
+            f"::warning::version-bump-branch resolved to PR-derived ref '{requested}'; "
+            f"falling back to default branch '{planned}'."
+        ]
+    raise ActionError("The release writer planned the version bump for another branch.")
+
+
+def bump_effects(bump: object, plan: dict, context: Context) -> tuple[list[str], dict]:
+    """Check a live version bump's commit, PR and landing and derive their lines.
+
+    Args:
+        bump: The ``bump`` object.
+        plan: The validated plan.
+        context: The request and this run's repository.
+
+    Returns:
+        The PR and landing lines, and the commit, PR and landing outputs.
+
+    Raises:
+        ActionError: A result is missing or invalid.
+    """
+    if not isinstance(bump, dict):
+        raise ActionError("The release writer returned no version bump.")
+    if not is_sha(bump.get("commit")):
+        raise ActionError("The release writer returned an invalid commit.")
+    number, url = pull_request_link(
+        bump.get("pull_request"), context.server, context.repository
+    )
+    landed, landed_commit = bump.get("landed"), bump.get("landed_commit")
+    if landed is not None and landed not in LANDINGS:
+        raise ActionError("The release writer returned an invalid landed.")
+    if (landed is None and landed_commit is not None) or (
+        landed and not is_sha(landed_commit)
+    ):
+        raise ActionError("The release writer returned an invalid landed_commit.")
+    lines = [f"Version bump pull request: {url}"]
+    if landed:
+        lines.append(
+            f"The version bump landed on {plan['bump_branch']} at {landed_commit} "
+            f"({LANDINGS[landed]})."
+        )
+    outputs = {
+        "commit": bump["commit"],
+        "pull-request-number": number,
+        "pull-request-url": url,
+        "landed": landed or "",
+        "landed-commit": landed_commit or "",
+    }
     return lines, outputs
+
+
+def bump_result(body: dict, context: Context) -> Outcome:
+    """Derive the version bump's lines, step outputs and step summary.
+
+    Args:
+        body: The 200 body.
+        context: The request and this run's repository.
+
+    Returns:
+        The ``release-version=`` and ``next-version=`` lines, and for a live bump the
+        ``Version bump pull request:`` line, which also goes to the step summary.
+
+    Raises:
+        ActionError: The answer does not match the request or holds an invalid value.
+    """
+    inputs = context.request["inputs"]
+    plan = checked(
+        body.get("plan"),
+        {
+            "release_sha": is_sha,
+            "bump_branch": is_branch,
+            "release_version": is_line,
+            "next_version": is_line,
+            "temp_branch": is_branch,
+        },
+        "plan",
+    )
+    if plan["release_sha"] != inputs["release_ref"]:
+        raise ActionError(
+            "The release writer planned the version bump for another release_ref."
+        )
+    lines = bump_branch_lines(plan["bump_branch"], inputs["version_bump_branch"])
+    lines += [
+        f"release-version={plan['release_version']}",
+        f"next-version={plan['next_version']}",
+    ]
+    effects = {
+        "commit": "",
+        "pull-request-number": "",
+        "pull-request-url": "",
+        "landed": "",
+        "landed-commit": "",
+    }
+    step_summary: list[str] = []
+    if not inputs["dry_run"]:
+        effect_lines, effects = bump_effects(body.get("bump"), plan, context)
+        lines += effect_lines
+        step_summary = effect_lines[:1]
+    outputs = {
+        "release-version": plan["release_version"],
+        "next-version": plan["next_version"],
+        "bump-branch": plan["bump_branch"],
+        **effects,
+    }
+    return Outcome(tuple(lines), outputs, tuple(step_summary))
+
+
+def publish_result(body: dict, context: Context) -> Outcome:
+    """Derive the GitHub release's printed URL and step outputs.
+
+    Args:
+        body: The 200 body.
+        context: The request and this run's repository.
+
+    Returns:
+        The release's URL line, as the template printed its ``html_url``, and the
+        outputs.
+
+    Raises:
+        ActionError: The answer names another tag or repository, or is invalid.
+    """
+    inputs, settings = context.request["inputs"], context.request["settings"]
+    plan = checked(body.get("plan"), {"tag": is_line}, "plan")
+    if plan["tag"] != f"{settings['tag_prefix']}v{inputs['release_version']}":
+        raise ActionError("The release writer planned another release tag.")
+    release = checked(body.get("release"), {"url": is_url_line}, "GitHub release")
+    if not release["url"].startswith(
+        f"{context.server}/{context.repository}/releases/"
+    ):
+        raise ActionError(
+            "The release writer returned a release URL for another repository."
+        )
+    outputs = {"tag": plan["tag"], "html-url": release["url"]}
+    return Outcome((release["url"],), outputs)
+
+
+OPERATIONS = {
+    "code-freeze": Operation(
+        name="code_freeze",
+        noun="freeze",
+        fields=(
+            ("inputs", "release_type", ("RELEASE_TYPE",), "text"),
+            ("inputs", "freeze_commit", ("FREEZE_COMMIT",), "text"),
+            ("inputs", "dry_run", ("DRY_RUN",), "flag"),
+            ("settings", "library_name", ("LIBRARY_NAME",), "text"),
+            ("settings", "python_package", ("PYTHON_PACKAGE",), "text"),
+            ("settings", "has_src_dir", ("HAS_SRC_DIR",), "flag"),
+            ("settings", "freeze_source_branch", ("FREEZE_SOURCE_BRANCH",), "text"),
+            ("settings", "packaging", ("PACKAGING",), "text"),
+            ("settings", "release_branch_prefix", ("RELEASE_BRANCH_PREFIX",), "text"),
+            ("settings", "next_pre_release", ("NEXT_PRE_RELEASE",), "text"),
+            ("settings", "next_dev", ("NEXT_DEV",), "text"),
+        ),
+        result=freeze_result,
+    ),
+    "version-bump": Operation(
+        name="version_bump",
+        noun="version bump",
+        fields=(
+            ("inputs", "release_ref", ("RELEASE_REF",), "text"),
+            ("inputs", "version_bump_branch", ("VERSION_BUMP_BRANCH",), "text"),
+            ("inputs", "dry_run", ("DRY_RUN",), "flag"),
+            ("settings", "library_name", ("LIBRARY_NAME",), "text"),
+            ("settings", "packaging", ("PACKAGING",), "text"),
+            (
+                "settings",
+                "bump_targets",
+                ("BUMP_TARGETS", "PYTHON_PACKAGE", "HAS_SRC_DIR"),
+                "targets",
+            ),
+            ("settings", "root_dir", ("ROOT_DIR",), "text"),
+            ("settings", "release_branch_pattern", ("RELEASE_BRANCH_PATTERN",), "text"),
+        ),
+        result=bump_result,
+    ),
+    "publish-release": Operation(
+        name="publish_release",
+        noun="release",
+        fields=(
+            ("inputs", "release_ref", ("RELEASE_REF",), "text"),
+            ("inputs", "release_version", ("RELEASE_VERSION",), "text"),
+            ("settings", "library_name", ("LIBRARY_NAME",), "text"),
+            ("settings", "tag_prefix", ("TAG_PREFIX",), "text"),
+            ("settings", "notes", ("PAYLOAD_FILE",), "notes"),
+        ),
+        result=publish_result,
+        fixed=(("inputs", "dry_run", False),),
+    ),
+}
 
 
 def write_outputs(path: str, values: Mapping[str, str]) -> None:
@@ -548,17 +1016,29 @@ def write_outputs(path: str, values: Mapping[str, str]) -> None:
             output.write(f"{name}={value}\n")
 
 
-def freeze(
+def write_summary(path: str, lines: tuple[str, ...]) -> None:
+    """Append lines to the step summary."""
+    with open(path, "a", encoding="utf-8") as step_summary:
+        for line in lines:
+            step_summary.write(f"{line}\n")
+
+
+def run_operation(
+    operation: Operation,
     environ: Mapping[str, str],
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
-) -> None:
-    """Request the freeze, then print today's lines and set the step outputs.
+) -> tuple[str, ...]:
+    """Request the operation, then print today's lines and set the step outputs.
 
     Args:
+        operation: The writer operation.
         environ: The step environment.
         sleep: Waits between attempts.
         clock: Returns monotonic seconds.
+
+    Returns:
+        The errors that fail the step after its outputs are set; empty on success.
 
     Raises:
         ActionError: The inputs are invalid, the writer refused, or it gave no valid
@@ -566,42 +1046,57 @@ def freeze(
     """
     url = release_url(environ.get("OIDC_EXCHANGE_URL", ""))
     hostname = urllib.parse.urlsplit(url).hostname or ""
-    request = freeze_request(environ)
+    request = build_request(operation, environ)
     repository = required(environ, "GITHUB_REPOSITORY")
     if not REPOSITORY_SHAPE.fullmatch(repository):
         raise ActionError("GITHUB_REPOSITORY is not an owner/name repository slug.")
     server = (environ.get("GITHUB_SERVER_URL") or DEFAULT_SERVER_URL).rstrip("/")
     output_path = required(environ, "GITHUB_OUTPUT")
-    status, raw = post_until_answered(url, request, environ, sleep, clock)
+    status, raw = post_until_answered(
+        url, request, operation.noun, environ, sleep, clock
+    )
     if status != 200:
         raise refusal(status, raw, hostname)
-    lines, outputs = freeze_result(raw, request, repository, server)
-    for line in lines:
+    body = json_object(raw)
+    header = answered_line(body, request, operation.noun)
+    outcome = operation.result(body, Context(request, repository, server, hostname))
+    for line in (header, *outcome.lines):
         say(line)
-    write_outputs(output_path, outputs)
+    write_outputs(output_path, outcome.outputs)
+    if outcome.summary:
+        write_summary(required(environ, "GITHUB_STEP_SUMMARY"), outcome.summary)
+    return outcome.errors
 
 
-def main(environ: Mapping[str, str]) -> int:
-    """Run the freeze request and print failures as workflow errors without tracebacks.
+def main(argv: list[str], environ: Mapping[str, str]) -> int:
+    """Run the named operation and print failures as workflow errors without tracebacks.
 
     A traceback could quote a URL or header, so unexpected errors print only their type.
 
     Args:
+        argv: The command line; ``argv[1]`` names the operation.
         environ: The step environment.
 
     Returns:
         The process exit code.
     """
     try:
-        freeze(environ)
+        operation = OPERATIONS.get(argv[1] if len(argv) == 2 else "")
+        if operation is None:
+            raise ActionError(
+                "Name one release writer operation: " + ", ".join(OPERATIONS) + "."
+            )
+        errors = run_operation(operation, environ)
     except ActionError as error:
         say(f"::error::{escape(str(error))}")
         return 1
     except Exception as error:
         say(f"::error::Unexpected {type(error).__name__} in the release writer action.")
         return 1
-    return 0
+    for message in errors:
+        say(f"::error::{escape(message)}")
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(os.environ))
+    sys.exit(main(sys.argv, os.environ))

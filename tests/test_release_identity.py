@@ -1,20 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise the protected release workflows without contacting GitHub."""
+"""Keep the release workflows credential-free: the release writer performs every write."""
 
-import json
 import os
 import re
 import subprocess
-import tempfile
-import unittest
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
 import yaml
 
+from release_writer_stub import load_client
 
-WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = ROOT / ".github/workflows"
+ACTIONS = ROOT / ".github/actions/release-writer"
+CLIENT = load_client()
 
 
 def expression(value, context):
@@ -31,313 +32,235 @@ def expression(value, context):
     return eval(source, {"__builtins__": {}}, {})
 
 
-class ReleaseIdentityTests(unittest.TestCase):
-    """Keep App use and branch authorization within production publication."""
+def load(name):
+    """Read a workflow or action manifest with every scalar as a string."""
+    return yaml.load((ROOT / name).read_text(), Loader=yaml.BaseLoader)
 
-    @classmethod
-    def setUpClass(cls):
-        """Read the actual shared workflows."""
-        cls.bump = yaml.safe_load((WORKFLOWS / "_release_bump.yml").read_text())[
-            "jobs"
-        ]["bump-next-version"]
-        cls.finalize = yaml.safe_load(
-            (WORKFLOWS / "_release_finalize.yml").read_text()
-        )["jobs"]["create-gh-release"]
 
-    def test_production_only_mints_environment_token(self):
-        """Both rehearsal modes use the job token, while legacy callers retain their App."""
-        for job in (self.bump, self.finalize):
-            for environment in ("", "gym-release"):
-                for validate, dry in (
-                    (False, False),
-                    (True, False),
-                    (False, True),
-                    (True, True),
-                ):
-                    context = {
-                        "inputs.release-environment": environment,
-                        "inputs.validate-only": validate,
-                        "inputs.dry-run": dry,
-                        "env.IS_INERT": str(validate or dry).lower(),
-                    }
-                    with self.subTest(
-                        environment=environment, validate=validate, dry=dry
-                    ):
-                        mints = [
-                            step
-                            for step in job["steps"]
-                            if "create-github-app-token" in step.get("uses", "")
-                            and expression(step["if"], context)
-                        ]
-                        if not environment:
-                            self.assertEqual(
-                                [s["with"]["private-key"] for s in mints],
-                                ["${{ secrets.BOT_KEY }}"],
-                            )
-                        elif validate or dry:
-                            self.assertEqual(mints, [])
-                            self.assertEqual(
-                                expression(job["environment"]["name"], context),
-                                "public",
-                            )
-                        else:
-                            self.assertEqual(
-                                expression(job["environment"]["name"], context),
-                                environment,
-                            )
-                            self.assertEqual(
-                                [s["with"]["private-key"] for s in mints],
-                                ["${{ secrets.RELEASE_APP_PRIVATE_KEY }}"],
-                            )
-                            self.assertEqual(
-                                mints[0]["with"]["app-id"], "${{ vars.RELEASE_APP_ID }}"
-                            )
-                            self.assertEqual(
-                                mints[0]["with"]["permission-contents"], "write"
-                            )
-
-    def test_guard_accepts_only_authorized_source(self):
-        """Run the protected bump guard with the same API responses as production."""
-        step = next(
-            s
-            for s in self.bump["steps"]
-            if s.get("name") == "Verify protected release source and destination"
-        )
-        mocks = """
-gh() {
-  case "$2" in
-    graphql) [[ -n "$BRANCH_REPLY" ]] && printf '%s\n' "$BRANCH_REPLY" ;;
-    "repos/org/repo/compare/$RELEASE_SHA...$TIP") [[ -n "$COMPARE_REPLY" ]] && printf '%s\n' "$COMPARE_REPLY" ;;
-    *) return 1 ;;
-  esac
+BUMP_WORKFLOW = load(".github/workflows/_release_bump.yml")
+FINALIZE_WORKFLOW = load(".github/workflows/_release_finalize.yml")
+LIBRARY_WORKFLOW = load(".github/workflows/_release_library.yml")
+BUMP = BUMP_WORKFLOW["jobs"]["bump-next-version"]
+FINALIZE = FINALIZE_WORKFLOW["jobs"]["create-gh-release"]
+MODES = [
+    (environment, validate, dry)
+    for environment in ("", "gym-release")
+    for validate in (False, True)
+    for dry in (False, True)
+]
+RETIRED_STEPS = {
+    "Create caller-supplied App token",
+    "Create protected release token",
+    "Verify protected release source and destination",
+    "Validate release config",
+    "Resolve version-bump-branch",
+    "Create and push deployment branch",
+    "Merge deploy-release branch into target",
+    "Delete temporary branch",
+    "Require protected release dispatch",
+    "Pin protected release tag",
+    "Publish GitHub release",
 }
-"""
-        pattern = "[rv][0-9].[0-9].[0-9]"
-        rule = dict(
-            pattern=pattern,
-            restrictsPushes=True,
-            blocksCreations=True,
-            requiresApprovingReviews=True,
-            requiresCodeOwnerReviews=True,
-        )
-        tip = "b" * 40
-        for target, changes, status, event_ref, accepted in (
-            ("r1.2.3", {}, "ahead", "main", True),
-            ("r1.2.3", {}, "identical", "main", True),
-            (
-                "main",
-                {"pattern": "main", "restrictsPushes": False},
-                "ahead",
-                "main",
-                True,
-            ),
-            ("r1.2.3", {"pattern": "*"}, "ahead", "main", False),
-            ("r1.2.3", {"restrictsPushes": False}, "ahead", "main", False),
-            ("r1.2.3", {"blocksCreations": False}, "ahead", "main", False),
-            (
-                "main",
-                {"pattern": "main", "requiresCodeOwnerReviews": False},
-                "ahead",
-                "main",
-                False,
-            ),
-            ("r1.2.3", {}, "diverged", "main", False),
-            ("r1.2.3", {}, "ahead", "feature", False),
-            ("r1.2.3", {}, "", "main", False),
-        ):
-            with self.subTest(
-                target=target, changes=changes, status=status, ref=event_ref
-            ):
-                env = dict(
-                    os.environ,
-                    GITHUB_EVENT_NAME="workflow_dispatch",
-                    GITHUB_REF="refs/heads/" + event_ref,
-                    DEFAULT_BRANCH="main",
-                    GITHUB_REPOSITORY="org/repo",
-                    GITHUB_REPOSITORY_OWNER="org",
-                    BRANCH_QUERY=step["env"]["BRANCH_QUERY"],
-                    RELEASE_SHA="a" * 40,
-                    RELEASE_PATTERN=pattern,
-                    BUMP_BRANCH=target,
-                    COMPARE_REPLY=status,
-                    TIP=tip,
-                    BRANCH_REPLY=json.dumps(
-                        {"branchProtectionRule": rule | changes, "target": {"oid": tip}}
-                    ),
-                )
-                run = subprocess.run(
-                    ["bash", "-euo", "pipefail", "-c", mocks + step["run"]],
-                    env=env,
-                    capture_output=True,
-                )
-                self.assertEqual(run.returncode == 0, accepted, run.stderr)
-
-    def test_protected_bump_waits_for_pr_review(self):
-        """Keep the new topic branch available for reviewers and native checks."""
-        steps = {step.get("name"): step for step in self.bump["steps"]}
-        create = steps["Create and push deployment branch"]
-        merge = steps["Merge deploy-release branch into target"]
-        cleanup = steps["Delete temporary branch"]
-        for environment in ("", "gym-release"):
-            context = {
-                "inputs.release-environment": environment,
-                "env.IS_INERT": "false",
-            }
-            self.assertTrue(expression(create["if"], context))
-            self.assertEqual(expression(merge["if"], context), not environment)
-            self.assertEqual(
-                expression(cleanup["if"].removeprefix("always() && "), context),
-                not environment,
-            )
-            prefix = expression(create["env"]["BUMP_BRANCH_PREFIX"], context)
-            self.assertEqual(
-                prefix, "release-bump" if environment else "deploy-release"
-            )
-
-    def test_only_legacy_bump_commits_skip_ci(self):
-        """Allow required GitHub checks to run on the protected bump PR head."""
-        create = next(
-            step
-            for step in self.bump["steps"]
-            if step.get("name") == "Create and push deployment branch"
-        )
-        commit = next(
-            line.strip()
-            for line in create["run"].splitlines()
-            if line.strip().startswith("git commit ")
-        )
-        title = "beep boop 🤖: Bumping Gym to v1.2.4"
-        for environment, expected in (
-            ("gym-release", title),
-            ("", title + " [skip ci]"),
-        ):
-            with self.subTest(environment=environment):
-                suffix = expression(
-                    create["env"]["CI_SKIP_SUFFIX"],
-                    {"inputs.release-environment": environment},
-                )
-                result = subprocess.run(
-                    ["bash", "-eu", "-c", 'git() { printf "%s" "$4"; }\n' + commit],
-                    env=dict(os.environ, BUMP_TITLE=title, CI_SKIP_SUFFIX=suffix),
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                self.assertEqual(result.stdout, expected)
 
 
-class ProtectedReleaseTagTests(unittest.TestCase):
-    """Exercise the release tag publication step against a disposable Git remote."""
+def step(job, name):
+    """Return the job's step with this name."""
+    return next(s for s in job["steps"] if s.get("name") == name)
 
-    def setUp(self):
-        """Create two release commits and read the exact GitHub Actions shell."""
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.checkout = Path(temp.name)
-        self.remote = self.checkout / "remote.git"
-        self.git("init", "--bare", str(self.remote))
-        self.git("init", "--initial-branch=main")
-        self.git("config", "user.name", "Release Test")
-        self.git("config", "user.email", "release@example.com")
-        self.git("config", "commit.gpgsign", "false")
-        self.git("config", "tag.gpgsign", "false")
-        self.git("commit", "--allow-empty", "-m", "first")
-        self.first = self.git("rev-parse", "HEAD")
-        self.git("commit", "--allow-empty", "-m", "second")
-        self.second = self.git("rev-parse", "HEAD")
-        self.git("remote", "add", "origin", str(self.remote))
-        self.git("push", "origin", "main")
-        steps = yaml.safe_load((WORKFLOWS / "_release_finalize.yml").read_text())[
-            "jobs"
-        ]["create-gh-release"]["steps"]
-        self.step = next(
-            s for s in steps if s.get("name") == "Pin protected release tag"
-        )
-        publish = next(s for s in steps if s.get("name") == "Publish GitHub release")
-        self.assertLess(steps.index(self.step), steps.index(publish))
 
-    def git(self, *args):
-        """Run a Git fixture command and return its stripped output."""
-        return subprocess.run(
-            ["git", *args],
-            cwd=self.checkout,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
+def context(environment, validate, dry):
+    """Build the expression context of one release mode."""
+    return {
+        "inputs.release-environment": environment,
+        "inputs.validate-only": validate,
+        "inputs.dry-run": dry,
+        "env.IS_INERT": str(validate or dry).lower(),
+    }
 
-    def pin(self, version, sha):
-        """Run the release step with local Git transport."""
-        return subprocess.run(
-            ["bash", "-eo", "pipefail", "-c", self.step["run"]],
-            cwd=self.checkout,
-            env=dict(os.environ, TAG_PREFIX="pkg-", VERSION=version, RELEASE_SHA=sha),
-            capture_output=True,
-            text=True,
-        )
 
-    def test_only_protected_publication_pins_a_tag(self):
-        """Skip pinning for every rehearsal and legacy production release."""
-        for environment in ("gym-release", ""):
-            for validate in (True, False):
-                for dry in (True, False):
-                    context = {
-                        "inputs.release-environment": environment,
-                        "inputs.validate-only": validate,
-                        "inputs.dry-run": dry,
-                    }
-                    self.assertEqual(
-                        expression(self.step["if"], context),
-                        bool(environment) and not (validate or dry),
-                    )
+def contract(workflow):
+    """Return the workflow_call contract of a workflow read with BaseLoader."""
+    return workflow["on"]["workflow_call"]
 
-    def test_new_and_existing_tags(self):
-        """Preserve existing tag objects and accept their peeled commit only on a match."""
-        for name, annotated in (("light", False), ("annotated", True)):
-            version = f"1.0.0-{name}"
-            tag = f"pkg-v{version}"
-            ref = f"refs/tags/{tag}"
-            if annotated:
-                self.git("tag", "-a", tag, self.first, "-m", "Signed-off release")
-                self.git("push", "origin", ref)
-            else:
-                created = self.pin(version, self.first)
-                self.assertEqual(created.returncode, 0, created.stderr)
-            tag_oid = self.git("--git-dir", str(self.remote), "rev-parse", ref)
-            for sha, accepted in ((self.first, True), (self.second, False)):
-                with self.subTest(tag=tag, sha=sha):
-                    run = self.pin(version, sha)
-                    self.assertEqual(run.returncode == 0, accepted, run.stderr)
-                    self.assertEqual(
-                        self.git("--git-dir", str(self.remote), "rev-parse", ref),
-                        tag_oid,
-                    )
-            self.assertEqual(
-                self.git(
-                    "--git-dir", str(self.remote), "rev-parse", f"{ref}^{{commit}}"
-                ),
-                self.first,
-            )
 
-    def test_racing_different_cutoffs(self):
-        """Only the publisher whose SHA owns the tag can proceed."""
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            runs = {
-                sha: pool.submit(self.pin, "race", sha)
-                for sha in (self.first, self.second)
-            }
-            accepted = [
-                sha for sha, run in runs.items() if run.result().returncode == 0
-            ]
-        tip = self.git(
-            "--git-dir", str(self.remote), "rev-parse", "refs/tags/pkg-vrace"
-        )
-        self.assertEqual(accepted, [tip])
+@pytest.mark.parametrize(
+    "path",
+    ["_release_bump.yml", "_release_finalize.yml", "_release_library.yml"],
+)
+def test_release_workflows_hold_no_release_credential(path):
+    """Drop the App inputs, keys and token mints; checkouts use the job token only."""
+    text = (WORKFLOWS / path).read_text()
+    for retired in (
+        "create-github-app-token",
+        "app-id",
+        "BOT_KEY",
+        "RELEASE_APP",
+        "vars.BOT_ID",
+        "secrets.PAT",
+        "steps.app-token",
+        "steps.release-token",
+        "git push",
+        "gh pr create",
+        "gh api --method POST",
+    ):
+        assert retired not in text, retired
+    workflow = load(f".github/workflows/{path}")
+    secrets = contract(workflow).get("secrets", {})
+    assert secrets["OIDC_EXCHANGE_URL"]["required"] == "false"
+    for job in workflow["jobs"].values():
+        for checkout in job.get("steps", []):
+            if checkout.get("uses", "").startswith("actions/checkout@"):
+                assert "token" not in checkout["with"]
+                assert checkout["with"]["persist-credentials"] == "false"
+        assert RETIRED_STEPS.isdisjoint(s.get("name") for s in job.get("steps", []))
 
-    def test_malformed_ref_and_transport_failure_block_publication(self):
-        """Reject invalid inputs and fail closed when Git cannot create or fetch the tag."""
-        for version, sha in (("1.0.0", "main"), ("invalid..tag", self.first)):
-            self.assertNotEqual(self.pin(version, sha).returncode, 0)
-        self.git("remote", "set-url", "origin", str(self.checkout / "missing.git"))
-        self.assertNotEqual(self.pin("1.0.0", self.first).returncode, 0)
-        self.assertEqual(self.git("--git-dir", str(self.remote), "tag", "--list"), "")
+
+def test_jobs_grant_only_read_access_and_an_oidc_token():
+    """Request the writer with an OIDC token; read the repository with the job token."""
+    assert BUMP_WORKFLOW["permissions"] == {"contents": "read"}
+    assert BUMP["permissions"] == {"contents": "read", "id-token": "write"}
+    assert "permissions" not in FINALIZE_WORKFLOW
+    assert FINALIZE["permissions"] == {
+        "contents": "read",
+        "pull-requests": "read",
+        "id-token": "write",
+    }
+    builder = step(FINALIZE, "Build Changelog")
+    assert builder["env"] == {"GITHUB_TOKEN": "${{ github.token }}"}
+
+
+def test_library_grants_each_job_what_its_workflow_needs():
+    """Replace the workflow-wide write grant with per-job read and OIDC grants."""
+    assert "permissions" not in LIBRARY_WORKFLOW
+    jobs = LIBRARY_WORKFLOW["jobs"]
+    assert jobs["validate-inputs"]["permissions"] == {}
+    assert jobs["bump"]["permissions"] == BUMP["permissions"]
+    assert jobs["build-test-publish-wheel"]["permissions"] == {"contents": "read"}
+    assert jobs["finalize"]["permissions"] == FINALIZE["permissions"]
+    for name in ("bump", "build-test-publish-wheel", "finalize"):
+        assert jobs[name]["secrets"] == "inherit"
+        assert "app-id" not in jobs[name]["with"]
+    assert "OIDC_EXCHANGE_URL" in contract(LIBRARY_WORKFLOW)["secrets"]
+
+
+@pytest.mark.parametrize(("environment", "validate", "dry"), MODES)
+def test_environments_follow_todays_selection(environment, validate, dry):
+    """Keep each mode's environment; the writer policy names the live one."""
+    values = context(environment, validate, dry)
+    bump = expression(BUMP["environment"]["name"], values)
+    finalize = expression(FINALIZE["environment"]["name"], values)
+    if validate or (environment and dry):
+        assert bump == "public"
+    else:
+        assert bump == (environment or "main")
+    assert finalize == ("public" if validate or dry else environment or "main")
+    assert BUMP["environment"]["deployment"] == "false"
+    assert FINALIZE["environment"]["deployment"] == "false"
+
+
+@pytest.mark.parametrize(("environment", "validate", "dry"), MODES)
+def test_only_dispatches_ask_the_writer(environment, validate, dry):
+    """A validate-only rehearsal computes locally; a dry run plans; a live run writes."""
+    values = context(environment, validate, dry)
+    inert = validate or dry
+    for name in ("Checkout repository", "Bump version(s)", "Record computed versions"):
+        assert expression(step(BUMP, name)["if"], values) is inert, name
+    bump_request = step(BUMP, "Request the version bump")
+    assert expression(bump_request["if"], values) is (not validate)
+    release_request = step(FINALIZE, "Request the GitHub release")
+    assert expression(release_request["if"], values) is (not inert)
+
+
+def test_bump_outputs_prefer_the_writers_answer():
+    """Report the writer's versions when it answered, the local rehearsal's otherwise."""
+    assert BUMP["outputs"] == {
+        name: f"${{{{ steps.writer.outputs.{name} || steps.bump.outputs.{name} }}}}"
+        for name in ("release-version", "next-version")
+    }
+    assert contract(BUMP_WORKFLOW)["outputs"]["release-version"]["value"] == (
+        "${{ jobs.bump-next-version.outputs.release-version }}"
+    )
+
+
+def action_environment(name, operation):
+    """Check an action passes each input as data and return its input names."""
+    action = load(f".github/actions/release-writer/{name}/action.yml")
+    (run,) = action["runs"]["steps"]
+    assert action["runs"]["using"] == "composite"
+    assert run["run"] == (
+        f'python3 -I "$GITHUB_ACTION_PATH/../release_writer.py" {operation}'
+    )
+    variables = CLIENT.OPERATIONS[operation].variables
+    assert run["env"] == {
+        "OIDC_EXCHANGE_URL": "${{ inputs.url }}",
+        **{
+            variable: f"${{{{ inputs.{variable.lower().replace('_', '-')} }}}}"
+            for variable in variables
+        },
+    }
+    assert set(action["inputs"]) == {"url"} | {
+        variable.lower().replace("_", "-") for variable in variables
+    }
+    return action
+
+
+def test_bump_request_passes_every_input():
+    """Hand the bump workflow's inputs and the exchange URL to the version bump action."""
+    action = action_environment("version-bump", "version-bump")
+    request = step(BUMP, "Request the version bump")
+    assert request["id"] == "writer"
+    assert request["uses"] == "$/.github/actions/release-writer/version-bump"
+    expected = {name: f"${{{{ inputs.{name} }}}}" for name in action["inputs"]}
+    expected["url"] = "${{ secrets.OIDC_EXCHANGE_URL }}"
+    assert request["with"] == expected
+    assert set(request["with"]) - {"url"} <= set(contract(BUMP_WORKFLOW)["inputs"])
+    assert set(action["outputs"]) >= {"release-version", "next-version"}
+
+
+def test_release_request_sends_the_rendered_payload():
+    """Send the payload the render step wrote, under the names the template uses."""
+    action = action_environment("publish-release", "publish-release")
+    request = step(FINALIZE, "Request the GitHub release")
+    assert request["uses"] == "$/.github/actions/release-writer/publish-release"
+    assert set(request["with"]) == set(action["inputs"])
+    assert request["with"] == {
+        "url": "${{ secrets.OIDC_EXCHANGE_URL }}",
+        "release-ref": "${{ inputs.release-ref }}",
+        "release-version": "${{ inputs.release-version }}",
+        "library-name": "${{ inputs.library-name }}",
+        "tag-prefix": "${{ inputs.gh-release-tag-prefix }}",
+        "payload-file": "${{ github.run_id }}/${{ inputs.root-dir }}/payload.txt",
+    }
+    render = step(FINALIZE, "Create release")["run"]
+    assert render.startswith('cd -- "$GITHUB_RUN_ID"\ncd -- "$ROOT_DIR"\n')
+    assert render.rstrip().endswith("printf '%s\\n' \"$PAYLOAD\" > payload.txt")
+    steps = FINALIZE["steps"]
+    assert steps.index(request) == len(steps) - 1
+
+
+def test_local_rehearsal_computes_the_bump_without_side_effects(tmp_path):
+    """Run the rehearsal bump on a package and read back its versions."""
+    package = tmp_path / "run" / "src" / "pkg"
+    package.mkdir(parents=True)
+    info = package / "package_info.py"
+    info.write_text('MAJOR = 0\nMINOR = 12\nPATCH = 1\nPRE_RELEASE = "rc2"\n')
+    output = tmp_path / "output"
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", step(BUMP, "Bump version(s)")["run"]],
+        cwd=tmp_path,
+        env=dict(
+            os.environ,
+            GITHUB_RUN_ID="run",
+            GITHUB_OUTPUT=str(output),
+            ROOT_DIR="./",
+            PACKAGING="uv",
+            BUMP_TARGETS="",
+            FALLBACK_PYPROJECT_NAME="pkg",
+            FALLBACK_SRC_DIR="src/",
+        ),
+        capture_output=True,
+        check=True,
+    )
+    assert output.read_text() == "release-version=0.12.1rc2\nnext-version=0.12.1rc3\n"
+    assert info.read_text() == 'MAJOR = 0\nMINOR = 12\nPATCH = 1\nPRE_RELEASE = "rc3"\n'
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["output", "run"]

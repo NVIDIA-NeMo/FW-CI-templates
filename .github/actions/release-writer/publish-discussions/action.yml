@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+name: Release writer publish discussions
+description: Ask the organization's CI-Events release writer to create or update the GitHub Discussions a rendered manifest lists
+inputs:
+  url:
+    description: Base URL of the OIDC exchange service, from the OIDC_EXCHANGE_URL secret; the action appends /github/release
+    required: true
+  manifest-file:
+    description: JSON array the job rendered; each entry holds the settings of one discussion or the error that stopped the render
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Request the discussions
+      id: discussions
+      shell: bash
+      env:
+        OIDC_EXCHANGE_URL: ${{ inputs.url }}
+        MANIFEST_FILE: ${{ inputs.manifest-file }}
+      run: python3 -I "$GITHUB_ACTION_PATH/../release_writer.py" publish-discussions

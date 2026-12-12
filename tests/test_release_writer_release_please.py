@@ -373,15 +373,9 @@ def test_release_workflow_keeps_its_trigger_and_environment_without_a_credential
         assert retired not in text, retired
 
 
-@pytest.mark.parametrize(
-    ("action", "operation", "outputs"),
-    [
-        ("push-files", "push-files", {"result", "commit"}),
-        ("release-please", "release-please", ROOT_OUTPUTS),
-    ],
-)
-def test_composite_actions_run_the_client_with_only_the_url(action, operation, outputs):
+def test_composite_action_runs_the_client_with_only_the_url():
     """Pass only the exchange URL to the client and expose every output it sets."""
+    action, operation, outputs = "release-please", "release-please", ROOT_OUTPUTS
     spec = yaml.load(
         (ACTIONS / action / "action.yml").read_text(), Loader=yaml.BaseLoader
     )

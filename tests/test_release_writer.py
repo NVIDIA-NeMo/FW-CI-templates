@@ -766,6 +766,6 @@ def test_operation_must_be_named(stub, tmp_path, arguments):
     assert result.returncode == 1
     assert result.stdout == (
         "::error::Name one release writer operation: code-freeze, version-bump, "
-        "publish-release, push-files, release-please.\n"
+        "publish-release, push-files, release-please, publish-discussions.\n"
     )
     assert stub.requests == []

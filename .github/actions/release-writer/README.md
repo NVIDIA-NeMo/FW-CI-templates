@@ -13,6 +13,7 @@ environment.
 | `release-writer/publish-release` | `publish_release` | `_release_finalize.yml` | Release tag and GitHub release |
 | `release-writer/push-files` | `push_files` | A job that commits generated files to its protected branch | One commit of the staged files, pushed with today's message and retries |
 | `release-writer/release-please` | `release_please` | A repository's release-please workflow | Release PR, tag and GitHub release; the release PR's auto-merge when the grant names one |
+| `release-writer/publish-discussions` | `publish_discussion` | A docs site's workflow that posts its articles to GitHub Discussions | One discussion per changed article, created or updated, and its `published` label |
 
 Use the workflows rather than the first three actions. Their calling jobs grant
 `id-token: write` and pass the `OIDC_EXCHANGE_URL` secret:
@@ -133,17 +134,32 @@ steps:
 | Input | Description |
 | --- | --- |
 | `url` | Base URL of the OIDC exchange service. |
+| `directory` | Git working tree whose commit and staged changes the action sends, relative to the workspace. Default `.`, the job's checkout. |
+| `by-reference` | `true` sends each added or modified file as its staged blob ID instead of its bytes, for up to 1000 files. Default `false`. |
+| `repository` | `owner/name` the push must land in, exactly as the grant names it. Default: this repository. |
+| `branch` | Branch the push must land on. Default empty: the branch the writer plans for this run. |
 
 | Output | Description |
 | --- | --- |
 | `result` | `pushed`; `up_to_date` when the branch already held the change; `unchanged` when nothing was staged. |
 | `commit` | The branch head after the push. Empty when nothing was staged. |
 
-The action reads the job's checkout: the checked-out commit and every change staged against it,
-as `git commit` would record them. It sends each added or modified file's exact staged bytes, and
-`null` for a deleted file. It refuses a type change, a symbolic link, a new executable or a
-changed mode, because the writer keeps a file's mode and gives a new file `100644`. With
-nothing staged it prints `No changes to commit` and sends no request.
+The action reads the git working tree `directory` names, the job's checkout by default: the
+checked-out commit and every change staged against it, as `git commit` would record them. It
+sends each added or modified file's exact staged bytes, and `null` for a deleted file, for at
+most 100 files. It refuses a type change, a symbolic link, a new executable or a changed mode,
+because the writer keeps a file's mode and gives a new file `100644`. Paths may contain spaces.
+With nothing staged it prints `No changes to commit` and sends no request.
+
+With `by-reference: "true"` the action sends `{"path", "blob"}`, the blob ID git staged, for an
+added or modified file instead of its bytes, and still `null` for a deleted file. It then sends
+up to 1000 files. The writer reads each blob from this repository at the run's commit, under the
+directory the grant names, and refuses a blob it does not find there. So the staged files must be
+copies of files this repository holds at that commit.
+
+The writer pushes to this repository's granted branch unless the grant names another target.
+The action checks the answer against `repository` and `branch`, and fails on a push to another
+repository or branch. Leave both at their defaults for a push to this repository's own branch.
 
 The repository's grant names the paths, the commit message, whether to sign off, and how many
 push attempts today's step made. The writer commits the files on the sent commit as
@@ -153,7 +169,45 @@ moved, a grant with more than one attempt rebases the commit onto the new head a
 up to today's attempt count; a path both sides changed fails like a rebase conflict. A grant
 with one attempt fails like a rejected push. The action prints `Pushed <commit> to <branch>.`,
 adds `It rebased onto <branch> first.` after a rebase, or prints `Everything up-to-date` when
-the branch already held the change.
+the branch already held the change. A push to another repository prints
+`Pushed <commit> to <branch> in <owner>/<name>.`
+
+A grant may instead name another repository and branch as the target. It then also says whether
+the sent commit must be the target branch's tip or an ancestor of it, whether the writer creates
+the branch from the target's default branch when it does not exist, and whether the commit is
+authored as `github-actions[bot]`. A docs site that publishes its posts to the `discussions`
+branch of `NVIDIA-NeMo/.github` clones that repository into a subdirectory, copies its docs in,
+stages them, and pushes by reference:
+
+```yaml
+# <docs site>/.github/workflows/deploy-discussions.yml (excerpt)
+permissions:
+  contents: read
+  id-token: write
+steps:
+  - name: Stage the discussions
+    id: stage
+    run: |
+      git clone https://github.com/NVIDIA-NeMo/.github.git .github-repo
+      cd .github-repo
+      git checkout discussions || git checkout -b discussions
+      cp -r ../docs/* . || true
+      git add .
+      if git diff --cached --quiet; then
+        echo "No changes to commit"
+        exit 0
+      fi
+      echo "changed=true" | tee -a "$GITHUB_OUTPUT"
+  - name: Push through the release writer
+    if: steps.stage.outputs.changed == 'true'
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/release-writer/push-files@<full commit SHA>
+    with:
+      url: ${{ secrets.OIDC_EXCHANGE_URL }}
+      directory: .github-repo
+      by-reference: "true"
+      repository: NVIDIA-NeMo/.github
+      branch: discussions
+```
 
 ## `release-writer/release-please`
 
@@ -198,15 +252,72 @@ and one `merge not ready (attempt <k>); retrying in 5s...` line per failed attem
 prints `release-please failed: <message>` and a failed auto-merge prints
 `failed to auto-merge release PR #<number>`, each as `::error::`.
 
+## `release-writer/publish-discussions`
+
+Replaces a deploy script's GitHub Discussions calls. The job renders each changed article as
+before, now without a token, and writes a manifest: a JSON array with one entry per article, in
+the order the script processed them. Each entry is either `{"settings": {...}}` for one
+discussion or `{"error": "<text>"}` for the exception that stopped the render:
+
+```jsonc
+[{"settings": {"source": "docs/discussions/posts/megatron-determinism/index.md",
+               "repository": "NVIDIA/Megatron-LM",
+               "category": "Announcements",
+               "title": "<title>",
+               "body": "<rendered body>"}}]
+```
+
+| Input | Description |
+| --- | --- |
+| `url` | Base URL of the OIDC exchange service. |
+| `manifest-file` | Path of the manifest the job rendered. |
+
+```yaml
+# <docs site>/.github/workflows/deploy-discussions.yml (excerpt)
+  - name: Publish the discussions
+    if: steps.changed-files.outputs.files != ''
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/release-writer/publish-discussions@<full commit SHA>
+    with:
+      url: ${{ secrets.OIDC_EXCHANGE_URL }}
+      manifest-file: ${{ runner.temp }}/discussions.json
+```
+
+`settings` holds exactly five strings: `source`, the changed article's repository-relative path;
+`repository`, the `owner/name` its metadata names; `category`; `title`; and `body`. `source` has
+at most 255 characters, `category` at most 100 and `title` at most 256, each on one printable
+line; `body` has at most 65536 characters. The action checks the whole manifest before it sends
+anything, and refuses a malformed one with an `::error::` naming the entry.
+
+The entries then run in order. Each `settings` entry is its own `publish_discussion` request,
+with its own OIDC tokens and the retries described under Behavior. The writer finds the
+repository's discussion labeled `published` with exactly that title and updates its title and
+body, or creates the discussion in the category and adds the `published` label, creating the
+label first when the repository has none. It acts only on the repositories and categories the
+grant names, as `svcnvidia-nemo-ci`, and follows a renamed repository. The action prints the
+script's lines:
+
+- `Created discussion: <url>`, then `Found existing 'published' label with ID: <id>` or
+  `Retrieved newly created 'published' label with ID: <id>`, then
+  `Attempting to add 'published' label (ID: <id>) to discussion`.
+- `Updated discussion: <url>` for an existing discussion.
+
+Adding the label can fail with a GraphQL error that the script ignored. The action ignores it
+too. An `error` entry prints its text as `::error::` and fails the step, and so does the first
+refusal. The discussions before it stay published and the entries after it are not sent, as the
+script's first exception ended its loop. An empty manifest prints `No changed files to process`
+and sends nothing. The action checks that each answer's URL is
+`https://github.com/<repository>/discussions/<number>` for the repository and number it reports,
+and that the discussion was `created` or `updated`.
+
 ## Behavior
 
 - Requests an OIDC token for the fixed audience `nvidia-nemo-release-writer`. Without
   `id-token: write` the step fails and names the missing permission.
 - Posts `{"id_token", "operation", "inputs", "settings"}` to `<url>/github/release` with one
   explicit `Content-Length`. The URL must be https without credentials, query or fragment.
-- The writer performs each operation once per run and resumes it on a retry. `push_files` and
-  `release_please` run once per run attempt instead, so re-running the job renders, pushes and
-  runs release-please again, as re-running the old steps did. On 202 (still working), 502, 503,
+- The writer performs each operation once per run and resumes it on a retry. `push_files`,
+  `release_please` and `publish_discussion` run once per run attempt instead, so re-running the
+  job renders, pushes, runs release-please and publishes again, as re-running the old steps did. On 202 (still working), 502, 503,
   504 or a transport failure, the action posts again with a fresh OIDC token after 2, 4, 8 and
   16 seconds, then every 30 seconds. It gives up after about 10 minutes; re-running the job
   resumes the same operation.
@@ -221,15 +332,16 @@ prints `release-please failed: <message>` and a failed auto-merge prints
 
 The client is `release_writer.py`, which uses only the Python standard library and runs with
 `python3 -I`. Its argument names the operation: `code-freeze`, `version-bump`,
-`publish-release`, `push-files` or `release-please`. `push-files` also runs `git` in the job's
-checkout.
+`publish-release`, `push-files`, `release-please` or `publish-discussions`. `push-files` also
+runs `git` in the job's checkout or the working tree `directory` names.
 
 ## Tests
 
 ```bash
 python3 -m pytest -q tests/test_release_writer.py tests/test_release_writer_bump.py \
   tests/test_release_writer_publish.py tests/test_release_writer_push_files.py \
-  tests/test_release_writer_release_please.py tests/test_code_freeze_workflow.py \
+  tests/test_release_writer_release_please.py \
+  tests/test_release_writer_publish_discussions.py tests/test_code_freeze_workflow.py \
   tests/test_release_identity.py
 ```
 

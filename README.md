@@ -271,13 +271,16 @@ the release writer, through the
 [`release-writer/release-please`](.github/actions/release-writer/README.md#release-writerrelease-please)
 action, to run `googleapis/release-please-action` v4.4.1 with `release-type: simple` as
 `svcnvidia-nemo-ci`, the identity the `main` environment's `PAT` held. Other repositories use
-the same action, and
+the same action,
 [`release-writer/push-files`](.github/actions/release-writer/README.md#release-writerpush-files)
-for jobs that commit generated files to a protected branch.
+for jobs that commit generated files to a protected branch, and
+[`release-writer/publish-discussions`](.github/actions/release-writer/README.md#release-writerpublish-discussions)
+for docs sites that post their articles to GitHub Discussions.
 
 ```sh
 python3 -m pytest -q tests/test_release_writer_push_files.py \
-  tests/test_release_writer_release_please.py
+  tests/test_release_writer_release_please.py \
+  tests/test_release_writer_publish_discussions.py
 ```
 
 ## OIDC exchange tokens

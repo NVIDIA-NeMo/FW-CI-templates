@@ -256,10 +256,11 @@ sent. A caller that moves to this revision must:
 - grant `id-token: write` to the calling job, next to `contents: read`. Without it GitHub
   rejects the nested job's permissions before any job starts, so the caller gets no run at all:
   `alert-on-failure` never runs and no Slack alert is sent;
-- pass the `OIDC_EXCHANGE_URL` secret and drop `ROSTER_TOKEN` and `NVIDIA_MANAGEMENT_ORG_PAT`.
-  A caller that keeps passing only the PATs keeps today's lookups (see below);
-- drop `membership_app_id`, `protected-pr-app`, `MEMBERSHIP_APP_PRIVATE_KEY` and
-  `PR_AUTOMATION_SIGNING_KEY`, which this workflow no longer accepts.
+- pass the `OIDC_EXCHANGE_URL` secret and drop `ROSTER_TOKEN`. A caller that keeps passing only
+  `ROSTER_TOKEN` keeps today's roster lookup (see below);
+- drop `NVIDIA_MANAGEMENT_ORG_PAT`, `membership_app_id`, `protected-pr-app`,
+  `MEMBERSHIP_APP_PRIVATE_KEY` and `PR_AUTOMATION_SIGNING_KEY`, which this workflow no longer
+  accepts.
 
 ```yaml
 validate-codeowners-membership:
@@ -272,10 +273,9 @@ validate-codeowners-membership:
     SLACK_TEAM_CHANNEL_WEBHOOK: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}
 ```
 
-With `OIDC_EXCHANGE_URL`, the service answers both lookups even when a PAT is also passed. A
-caller without it keeps both lookups on the existing secrets, unchanged:
-`NVIDIA_MANAGEMENT_ORG_PAT` expands teams, and `ROSTER_TOKEN` (or `NVIDIA_MANAGEMENT_ORG_PAT`)
-reads the roster.
+With `OIDC_EXCHANGE_URL`, the service answers both lookups even when `ROSTER_TOKEN` is also
+passed. A caller without it keeps the roster lookup on `ROSTER_TOKEN`, unchanged, but can no
+longer expand teams: the expand job fails when CODEOWNERS names a team.
 
 ## Pre-flight SSO membership
 

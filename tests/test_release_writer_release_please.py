@@ -223,6 +223,66 @@ def test_auto_merge_prints_todays_merge_step_lines(stub, tmp_path, merge, lines)
     ]
 
 
+WRITER_PULL = {
+    "headBranchName": "release-please--branches--main--components--regent-sdk",
+    "baseBranchName": "main",
+    "number": 55,
+    "title": "chore(main): release 0.10.1",
+    "body": ":robot: I have created a release *beep* *boop*",
+    "files": [],
+    "labels": ["autorelease: pending"],
+}
+WRITER_UNCHANGED = {
+    "releases_created": "false",
+    "paths_released": "[]",
+    "prs_created": "false",
+    "pr": json.dumps(WRITER_PULL),
+    "prs": json.dumps([WRITER_PULL]),
+}
+WRITER_MERGED_RECOVERED = {
+    "number": 55,
+    "result": "merged",
+    "failed_attempts": 0,
+    "recovered": True,
+}
+
+
+@pytest.mark.parametrize(
+    ("merge", "lines"),
+    [
+        (WRITER_MERGED_RECOVERED, ["auto-merging release PR #55"]),
+        (
+            {
+                **WRITER_MERGED_RECOVERED,
+                "result": "already_merged",
+                "failed_attempts": 1,
+            },
+            [
+                "auto-merging release PR #55",
+                "merge not ready (attempt 1); retrying in 5s...",
+                f"! Pull request {REPOSITORY}#55 was already merged",
+            ],
+        ),
+    ],
+)
+def test_recovered_merge_after_lost_outputs_keeps_the_outputs(
+    stub, tmp_path, merge, lines
+):
+    """Accept the writer's recovered merge when the retry's release-please run reported no PR.
+
+    The answer is the one the writer returns after a lost outputs save (its
+    ``test_lost_outputs_save_merges_the_stored_release_pr_on_the_retry``): the second run's
+    outputs with ``prs_created`` false, and the merge of the first run's PR marked recovered.
+    """
+    script(stub, [answer(WRITER_UNCHANGED, merge)])
+    env = runner_environment(stub, tmp_path)
+    result = release_please(env)
+    assert result.returncode == 0, result.stdout
+    assert unmasked(result.stdout) == [header(), *lines]
+    assert heredoc_outputs(env) == WRITER_UNCHANGED
+    assert len(calls(stub, RELEASE_PATH)) == 1
+
+
 @pytest.mark.parametrize(
     ("outputs", "merge", "problem"),
     [
@@ -277,6 +337,51 @@ def test_auto_merge_prints_todays_merge_step_lines(stub, tmp_path, merge, lines)
             {**PR_OUTPUTS, "prs_created": "false"},
             {"number": 628, "result": "merged", "failed_attempts": 0},
             "did not report",
+        ),
+        (
+            {**PR_OUTPUTS, "prs_created": "false"},
+            {
+                "number": 628,
+                "result": "merged",
+                "failed_attempts": 0,
+                "recovered": False,
+            },
+            "did not report",
+        ),
+        (
+            {**PR_OUTPUTS, "prs_created": "false"},
+            {
+                "number": 628,
+                "result": "merged",
+                "failed_attempts": 0,
+                "recovered": "true",
+            },
+            "invalid recovered",
+        ),
+        (
+            {**PR_OUTPUTS, "prs_created": "false"},
+            {
+                "number": True,
+                "result": "merged",
+                "failed_attempts": 0,
+                "recovered": True,
+            },
+            "invalid number",
+        ),
+        (
+            {**PR_OUTPUTS, "prs_created": "false"},
+            {
+                "number": 628,
+                "result": "closed",
+                "failed_attempts": 0,
+                "recovered": True,
+            },
+            "invalid result",
+        ),
+        (
+            PR_OUTPUTS,
+            {"number": 1, "result": "merged", "failed_attempts": 0, "recovered": True},
+            "invalid number",
         ),
     ],
 )

@@ -1308,6 +1308,37 @@ def release_pull_request(outputs: dict[str, str]) -> dict | None:
     return checked(json_output(outputs, "pr"), checks, "release pull request")
 
 
+def merged_pull_number(merge: dict, pull: dict | None) -> int:
+    """Return the number of the release PR the writer merged.
+
+    A merge names the release PR release-please reported. When a retry of the run attempt
+    lost the outputs of the attempt's first release-please run, the second run reports no
+    release PR, and the writer marks its merge ``recovered``: it merged the PR the first run
+    created or updated, which only the merge's own ``number`` names.
+
+    Args:
+        merge: The ``merge`` object.
+        pull: The release PR, or ``None`` when release-please reported none.
+
+    Returns:
+        The reported PR's number, or a recovered merge's own number.
+
+    Raises:
+        ActionError: The merge is neither reported nor recovered, or its ``recovered`` or
+            recovered ``number`` is invalid.
+    """
+    recovered = merge.get("recovered", False)
+    if not isinstance(recovered, bool):
+        raise ActionError("The release writer returned an invalid recovered.")
+    if pull is not None:
+        return pull["number"]
+    if not recovered:
+        raise ActionError("The release writer merged a release PR it did not report.")
+    if not is_number(merge.get("number")):
+        raise ActionError("The release writer returned an invalid number.")
+    return merge["number"]
+
+
 def merge_lines(merge: object, pull: dict | None, context: Context) -> list[str]:
     """Check the writer's auto-merge of the release PR and print today's merge step lines.
 
@@ -1321,13 +1352,14 @@ def merge_lines(merge: object, pull: dict | None, context: Context) -> list[str]
         warning when the PR was already merged.
 
     Raises:
-        ActionError: The merge names another PR or is invalid.
+        ActionError: The merge names another PR, merged an unreported PR it did not
+            recover, or is invalid.
     """
     if merge is None:
         return []
-    if pull is None:
-        raise ActionError("The release writer merged a release PR it did not report.")
-    number = pull["number"]
+    if not isinstance(merge, dict):
+        raise ActionError("The release writer returned no merge.")
+    number = merged_pull_number(merge, pull)
     merged = checked(
         merge,
         {

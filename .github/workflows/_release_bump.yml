@@ -20,7 +20,8 @@ name: "Release: bump version(s)"
 # its policy names: the caller's release workflow on its protected branch,
 # pinning this workflow by commit SHA, in the named environment. A validate-only
 # rehearsal computes the bump locally and sends no request. The calling job must
-# grant id-token: write.
+# grant id-token: write. A branch or tag release-ref reaches the writer as the
+# commit this job checks out for it, the commit the bump builds on.
 
 defaults:
   run:
@@ -163,8 +164,20 @@ jobs:
       FALLBACK_PYPROJECT_NAME: ${{ inputs.python-package }}
       FALLBACK_SRC_DIR: ${{ inputs.has-src-dir && 'src/' || '' }}
     steps:
+      - name: Check whether release-ref is a commit SHA
+        id: release-ref
+        if: env.IS_INERT != 'true'
+        env:
+          RELEASE_REF: ${{ inputs.release-ref }}
+        run: |
+          if [[ "$RELEASE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "is-sha=true" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "is-sha=false" | tee -a "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout repository
-        if: env.IS_INERT == 'true'
+        if: env.IS_INERT == 'true' || steps.release-ref.outputs.is-sha == 'false'
         uses: actions/checkout@v6
         with:
           path: ${{ github.run_id }}
@@ -259,13 +272,27 @@ jobs:
             echo "is created on this repo."
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
+      - name: Resolve release-ref to a commit
+        id: release-commit
+        if: ${{ !inputs.validate-only }}
+        env:
+          RELEASE_REF: ${{ inputs.release-ref }}
+        run: |
+          if [[ "$RELEASE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            COMMIT="$RELEASE_REF"
+          elif ! COMMIT=$(git -C "$GITHUB_RUN_ID" rev-parse --verify --quiet 'HEAD^{commit}'); then
+            echo "::error::release-ref does not resolve to a commit of $GITHUB_REPOSITORY. Pass a full commit SHA, or a branch or tag that exists."
+            exit 1
+          fi
+          echo "sha=$COMMIT" | tee -a "$GITHUB_OUTPUT"
+
       - name: Request the version bump
         id: writer
         if: ${{ !inputs.validate-only }}
         uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/release-writer/version-bump@ef5bdc50a769fa69c86be05782f8c03233268d38
         with:
           url: ${{ secrets.OIDC_EXCHANGE_URL }}
-          release-ref: ${{ inputs.release-ref }}
+          release-ref: ${{ steps.release-commit.outputs.sha }}
           version-bump-branch: ${{ inputs.version-bump-branch }}
           dry-run: ${{ inputs.dry-run }}
           library-name: ${{ inputs.library-name }}

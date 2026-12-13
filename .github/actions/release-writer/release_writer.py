@@ -11,6 +11,8 @@ The first argument names the operation, and each one reproduces the writes of a 
   commit-and-push step made them.
 - ``release-please``: the release PR, tag and GitHub release of
   ``googleapis/release-please-action``, and the repository's auto-merge of the release PR.
+- ``publish-discussions``: the GitHub Discussions a docs site's deploy script created or
+  updated, one ``publish_discussion`` request per entry of the manifest the job rendered.
 
 The client requests an OIDC token for the release writer audience and posts it with the
 operation's inputs and repository settings to ``<url>/github/release``. The writer
@@ -27,6 +29,7 @@ appears only in its own ``::add-mask::`` line.
 from __future__ import annotations
 
 import base64
+import functools
 import http.client
 import json
 import os
@@ -89,6 +92,7 @@ AFTER_FREEZE_STATES = {True: ("planned", "failed"), False: ("succeeded", "failed
 NO_PULL_REQUEST = {"number": "", "url": "", "operation": ""}
 GIT_TIMEOUT_SECONDS = 60
 MAX_STAGED_FILES = 100
+MAX_REFERENCED_FILES = 1000
 STAGED_ENTRY = re.compile(
     r":(?P<src_mode>[0-7]{6}) (?P<dst_mode>[0-7]{6}) [0-9a-f]{40} (?P<blob>[0-9a-f]{40}) "
     r"(?P<status>[A-Z])"
@@ -102,6 +106,22 @@ MAX_OUTPUTS = 200
 OUTPUT_DELIMITER = "ghadelimiter_"
 MERGE_RESULTS = ("merged", "already_merged", "auto_merge_enabled")
 MERGE_RETRY_LINE = "merge not ready (attempt {attempt}); retrying in 5s..."
+NODE_ID_SHAPE = re.compile(r"[A-Za-z0-9_=+/-]{1,128}")
+DISCUSSION_LABEL = "published"
+DISCUSSION_OPERATIONS = ("created", "updated")
+DISCUSSION_SETTINGS = ("source", "repository", "category", "title", "body")
+NO_DISCUSSIONS = "No changed files to process"
+MAX_SOURCE_CHARS = 255
+MAX_CATEGORY_CHARS = 100
+MAX_TITLE_CHARS = 256
+MAX_BODY_CHARS = 65_536
+INVALID_MANIFEST_ENTRY = (
+    "manifest-file entry {number} must hold either settings or error, and nothing else."
+)
+INVALID_DISCUSSION_SETTINGS = (
+    "manifest-file entry {number} settings must hold exactly the source, repository, "
+    "category, title and body strings."
+)
 
 Reply = tuple[int, bytes]
 Field = tuple[str, str, tuple[str, ...], str]
@@ -113,12 +133,17 @@ class ActionError(Exception):
 
 @dataclass(frozen=True)
 class Context:
-    """What a 200 answer is checked against: the request and this run's repository."""
+    """What a 200 answer is checked against: the request and this run's repository.
+
+    ``expected`` holds what the answer must name beyond the request, for example the
+    repository and branch a push targets; most operations expect nothing more.
+    """
 
     request: dict
     repository: str
     server: str
     hostname: str
+    expected: Mapping[str, str] = dataclass_field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -141,6 +166,11 @@ def never_idle(request: dict) -> Outcome | None:
     return None
 
 
+def expects_nothing(environ: Mapping[str, str], repository: str) -> dict[str, str]:
+    """Expect nothing of an answer beyond the request and this run's repository."""
+    return {}
+
+
 @dataclass(frozen=True)
 class Operation:
     """One writer operation: its request fields and how its answer becomes the step result.
@@ -151,6 +181,8 @@ class Operation:
     ``idle`` returns the step result of a request that has nothing to do, which is then
     not sent, or ``None``. ``resumed_note`` adds the "resumed" sentence to the first
     line; an operation the writer performs once per run attempt leaves it out.
+    ``expects`` reads, from the step environment and this run's repository, what the
+    answer must name beyond the request; it becomes ``Context.expected``.
     """
 
     name: str
@@ -160,6 +192,7 @@ class Operation:
     fixed: tuple[tuple[str, str, object], ...] = ()
     idle: Callable[[dict], Outcome | None] = never_idle
     resumed_note: bool = True
+    expects: Callable[[Mapping[str, str], str], dict[str, str]] = expects_nothing
 
     @property
     def variables(self) -> tuple[str, ...]:
@@ -368,10 +401,30 @@ def release_notes(payload_file: str) -> str:
     return body
 
 
-def git(*arguments: str) -> bytes:
-    """Run one git command in the job's checkout and return its standard output.
+def checkout_directory(directory: str) -> str:
+    """Resolve the ``directory`` input: the job's checkout by default.
 
     Args:
+        directory: The input; empty means the step's working directory.
+
+    Returns:
+        The directory git runs in.
+
+    Raises:
+        ActionError: The input names no directory.
+    """
+    resolved = directory or "."
+    if not os.path.isdir(resolved):
+        raise ActionError("directory must name a git working tree in the workspace.")
+    return resolved
+
+
+def git(directory: str, *arguments: str) -> bytes:
+    """Run one git command in a git working tree and return its standard output.
+
+    Args:
+        directory: The git working tree the command runs in, the job's checkout by
+            default.
         arguments: The git arguments.
 
     Returns:
@@ -383,6 +436,7 @@ def git(*arguments: str) -> bytes:
     try:
         completed = subprocess.run(
             ["git", *arguments],
+            cwd=directory,
             capture_output=True,
             timeout=GIT_TIMEOUT_SECONDS,
             check=False,
@@ -396,10 +450,12 @@ def git(*arguments: str) -> bytes:
     return completed.stdout
 
 
-def head_commit() -> str:
+def head_commit(directory: str) -> str:
     """Return the full SHA of the checked-out commit the staged changes build on."""
     sha = (
-        git("rev-parse", "--verify", "HEAD^{commit}").decode("ascii", "replace").strip()
+        git(directory, "rev-parse", "--verify", "HEAD^{commit}")
+        .decode("ascii", "replace")
+        .strip()
     )
     if not SHA_SHAPE.fullmatch(sha):
         raise ActionError("git rev-parse did not name the checked-out commit.")
@@ -435,7 +491,7 @@ def staged_entries(raw: bytes) -> list[tuple[re.Match, str]]:
     return entries
 
 
-def staged_file(entry: re.Match, path: str) -> dict:
+def staged_file(entry: re.Match, path: str, directory: str, by_reference: bool) -> dict:
     """Describe one staged change the way the writer pushes it.
 
     A deletion has ``null`` content. An added file must be a regular ``100644`` file,
@@ -445,9 +501,12 @@ def staged_file(entry: re.Match, path: str) -> dict:
     Args:
         entry: The parsed raw diff header.
         path: The staged path.
+        directory: The git working tree that staged it.
+        by_reference: Whether to name the staged blob instead of sending its bytes.
 
     Returns:
-        The ``path`` and the base64 of its exact staged bytes, or ``null``.
+        The ``path`` and the base64 of its exact staged bytes, or ``null``; by reference,
+        the ``path`` and its staged ``blob`` ID instead of the bytes.
 
     Raises:
         ActionError: The change is not an addition, modification or deletion of a
@@ -466,30 +525,50 @@ def staged_file(entry: re.Match, path: str) -> dict:
         raise ActionError(
             f"{path} is not a regular file with the mode the release writer keeps."
         )
-    content = git("cat-file", "blob", entry["blob"])
+    if by_reference:
+        return {"path": path, "blob": entry["blob"]}
+    content = git(directory, "cat-file", "blob", entry["blob"])
     return {"path": path, "content": base64.b64encode(content).decode("ascii")}
 
 
-def staged_files() -> list[dict]:
+def staged_files(directory: str, by_reference: bool) -> list[dict]:
     """Read every change staged against ``HEAD``, as ``git commit`` would record it.
 
+    Args:
+        directory: The git working tree that staged the changes.
+        by_reference: Whether to name each staged blob instead of sending its bytes,
+            which raises the file limit from ``MAX_STAGED_FILES`` to
+            ``MAX_REFERENCED_FILES``.
+
     Returns:
-        One entry per staged path: its base64 content, or ``null`` for a deletion.
+        One entry per staged path: its base64 content or blob ID, or ``null`` for a
+        deletion.
 
     Raises:
-        ActionError: git failed, more than ``MAX_STAGED_FILES`` paths are staged, or a
-            change is one the writer cannot reproduce.
+        ActionError: git failed, more paths are staged than the limit, or a change is
+            one the writer cannot reproduce.
     """
     raw = git(
-        "diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", "HEAD", "--"
+        directory,
+        "diff",
+        "--cached",
+        "--raw",
+        "-z",
+        "--no-renames",
+        "--no-abbrev",
+        "HEAD",
+        "--",
     )
     entries = staged_entries(raw)
-    if len(entries) > MAX_STAGED_FILES:
+    limit = MAX_REFERENCED_FILES if by_reference else MAX_STAGED_FILES
+    if len(entries) > limit:
         raise ActionError(
-            f"More than {MAX_STAGED_FILES} files are staged; the release writer "
+            f"More than {limit} files are staged; the release writer "
             "pushes at most that many."
         )
-    return [staged_file(entry, path) for entry, path in entries]
+    return [
+        staged_file(entry, path, directory, by_reference) for entry, path in entries
+    ]
 
 
 def field_value(kind: str, variables: tuple[str, ...], environ: Mapping[str, str]):
@@ -497,18 +576,21 @@ def field_value(kind: str, variables: tuple[str, ...], environ: Mapping[str, str
 
     Args:
         kind: ``text``, ``flag``, ``targets`` or ``notes``; or ``head`` and ``staged``,
-            which read the checkout's commit and staged changes instead.
+            which read the commit and staged changes of the git working tree the
+            ``directory`` input names, the job's checkout by default. ``staged`` also
+            reads ``by-reference``, false by default.
         variables: The variables the field is read from, in the reader's order.
         environ: The step environment.
 
     Returns:
         The field value for the request body.
     """
-    if kind == "head":
-        return head_commit()
-    if kind == "staged":
-        return staged_files()
     values = [environ.get(name, "") for name in variables]
+    if kind == "head":
+        return head_commit(checkout_directory(values[0]))
+    if kind == "staged":
+        by_reference = flag(variables[1], values[1] or "false")
+        return staged_files(checkout_directory(values[0]), by_reference)
     if kind == "flag":
         return flag(variables[0], values[0])
     if kind == "targets":
@@ -741,7 +823,7 @@ def checked(
     if not isinstance(value, dict):
         raise ActionError(f"The release writer returned no {name}.")
     for field, check in checks.items():
-        if not check(value.get(field)):
+        if field not in value or not check(value[field]):
             raise ActionError(f"The release writer returned an invalid {field}.")
     return {field: value[field] for field in checks}
 
@@ -1181,19 +1263,69 @@ def push_commit(push: dict, result: str) -> str:
     raise ActionError("The release writer returned an invalid commit.")
 
 
+def push_expectations(environ: Mapping[str, str], repository: str) -> dict[str, str]:
+    """Read the repository and branch the push answer must name from the action inputs.
+
+    Args:
+        environ: The step environment.
+        repository: This run's ``owner/name``, the default target repository.
+
+    Returns:
+        The expected ``repository``, and the expected ``branch`` or empty for the branch
+        the writer plans for this run.
+
+    Raises:
+        ActionError: An input is not a repository slug or branch name.
+    """
+    target = environ.get("REPOSITORY") or repository
+    if not REPOSITORY_SHAPE.fullmatch(target):
+        raise ActionError("repository must be an owner/name repository slug.")
+    branch = environ.get("BRANCH", "")
+    if branch and not is_branch(branch):
+        raise ActionError("branch must be a branch name.")
+    return {"repository": target, "branch": branch}
+
+
+def push_target(push: dict, planned: str, context: Context) -> tuple[str, str]:
+    """Check the repository and branch the writer pushed to against the inputs.
+
+    An answer may leave them out only while the inputs name this run's repository and
+    the branch the writer plans, as every push did before they existed.
+
+    Args:
+        push: The ``push`` object.
+        planned: The plan's validated branch.
+        context: The request, this run's repository and the expected target.
+
+    Returns:
+        The repository and branch the push landed on.
+
+    Raises:
+        ActionError: The answer names or omits a target the inputs do not expect.
+    """
+    repository = context.expected["repository"]
+    branch = context.expected["branch"] or planned
+    named = repository != context.repository or bool(context.expected["branch"])
+    for field, expected in (("repository", repository), ("branch", branch)):
+        if (named or field in push) and push.get(field) != expected:
+            raise ActionError(f"The release writer returned a push to another {field}.")
+    return repository, branch
+
+
 def push_result(body: dict, context: Context) -> Outcome:
     """Check the writer's push of the staged files and derive its lines and outputs.
 
     Args:
         body: The 200 body.
-        context: The request and this run's repository.
+        context: The request, this run's repository and the expected push target.
 
     Returns:
-        One line naming the pushed commit, or git's no-op line, and the ``result`` and
-        ``commit`` outputs.
+        One line naming the pushed commit, and the target repository when it is not
+        this run's, or git's no-op line, and the ``result`` and ``commit`` outputs.
 
     Raises:
-        ActionError: The answer names another base commit or files, or is invalid.
+        ActionError: The answer names another base commit, files, repository or
+            branch, or is invalid.
     """
     request = context.request
     plan = checked(body.get("plan"), {"branch": is_branch}, "plan")
@@ -1211,9 +1343,11 @@ def push_result(body: dict, context: Context) -> Outcome:
     commit = push_commit(body["push"], result)
     if push["rebased"] and result != "pushed":
         raise ActionError("The release writer returned an invalid rebased.")
-    line = PUSH_LINES.get(result, f"Pushed {commit} to {plan['branch']}.")
+    repository, branch = push_target(body["push"], plan["branch"], context)
+    elsewhere = "" if repository == context.repository else f" in {repository}"
+    line = PUSH_LINES.get(result, f"Pushed {commit} to {branch}{elsewhere}.")
     if push["rebased"]:
-        line += f" It rebased onto {plan['branch']} first."
+        line += f" It rebased onto {branch} first."
     return Outcome((line,), {"result": result, "commit": commit})
 
 
@@ -1411,6 +1545,115 @@ def release_please_result(body: dict, context: Context) -> Outcome:
     return Outcome(tuple(lines), {}, heredoc_outputs=outputs)
 
 
+def is_repository(value: object) -> bool:
+    """Report whether a value is an ``owner/name`` repository slug."""
+    return isinstance(value, str) and REPOSITORY_SHAPE.fullmatch(value) is not None
+
+
+def is_node_id(value: object) -> bool:
+    """Report whether a value is a GitHub GraphQL node ID that is safe on one line."""
+    return isinstance(value, str) and NODE_ID_SHAPE.fullmatch(value) is not None
+
+
+def is_flag(value: object) -> bool:
+    """Report whether a value is a JSON boolean."""
+    return isinstance(value, bool)
+
+
+def discussion_link(discussion: object, server: str) -> dict:
+    """Validate the discussion the writer created or updated, or fail.
+
+    The repository may differ from the requested one, because GitHub follows renames.
+
+    Args:
+        discussion: The ``discussion`` object.
+        server: The GitHub server URL.
+
+    Returns:
+        The discussion's repository, number, URL and operation.
+
+    Raises:
+        ActionError: A field is invalid, or the URL does not name the repository and
+            number the answer reports.
+    """
+    fields = checked(
+        discussion,
+        {
+            "repository": is_repository,
+            "number": is_number,
+            "url": is_url_line,
+            "operation": lambda value: value in DISCUSSION_OPERATIONS,
+        },
+        "discussion",
+    )
+    expected = f"{server}/{fields['repository']}/discussions/{fields['number']}"
+    if fields["url"] != expected:
+        raise ActionError("The release writer returned an invalid discussion URL.")
+    return fields
+
+
+def added_label_lines(label: object) -> tuple[str, ...]:
+    """Check the label of a created discussion and print today's label lines.
+
+    Args:
+        label: The ``label`` object.
+
+    Returns:
+        The found or newly created label line and the attempt to add it; ``added``
+        false, a GraphQL error the deploy script ignored, prints nothing more.
+
+    Raises:
+        ActionError: A field is invalid.
+    """
+    fields = checked(
+        label,
+        {
+            "name": lambda value: value == DISCUSSION_LABEL,
+            "id": is_node_id,
+            "created": is_flag,
+            "added": is_flag,
+        },
+        "label",
+    )
+    found = "Retrieved newly created" if fields["created"] else "Found existing"
+    return (
+        f"{found} '{DISCUSSION_LABEL}' label with ID: {fields['id']}",
+        f"Attempting to add '{DISCUSSION_LABEL}' label (ID: {fields['id']}) "
+        "to discussion",
+    )
+
+
+def discussion_result(body: dict, context: Context) -> Outcome:
+    """Derive the deploy script's lines for one created or updated discussion.
+
+    Args:
+        body: The 200 body.
+        context: The request and the GitHub server.
+
+    Returns:
+        ``Created discussion: <url>`` and the label lines, or
+        ``Updated discussion: <url>`` for a discussion whose label stayed as it was.
+
+    Raises:
+        ActionError: The discussion or label is invalid.
+    """
+    discussion = discussion_link(body.get("discussion"), context.server)
+    if discussion["operation"] == "updated":
+        checked(
+            body.get("label"),
+            {
+                "name": lambda value: value == DISCUSSION_LABEL,
+                "id": lambda value: value is None,
+                "created": lambda value: value is False,
+                "added": lambda value: value is False,
+            },
+            "label",
+        )
+        return Outcome((f"Updated discussion: {discussion['url']}",), {})
+    lines = added_label_lines(body.get("label"))
+    return Outcome((f"Created discussion: {discussion['url']}", *lines), {})
+
+
 OPERATIONS = {
     "code-freeze": Operation(
         name="code_freeze",
@@ -1467,13 +1710,14 @@ OPERATIONS = {
         name="push_files",
         noun="push",
         fields=(
-            ("settings", "base_sha", (), "head"),
-            ("settings", "files", (), "staged"),
+            ("settings", "base_sha", ("DIRECTORY",), "head"),
+            ("settings", "files", ("DIRECTORY", "BY_REFERENCE"), "staged"),
         ),
         result=push_result,
         fixed=(("inputs", "dry_run", False),),
         idle=nothing_staged,
         resumed_note=False,
+        expects=push_expectations,
     ),
     "release-please": Operation(
         name="release_please",
@@ -1484,6 +1728,19 @@ OPERATIONS = {
         resumed_note=False,
     ),
 }
+DISCUSSION = Operation(
+    name="publish_discussion",
+    noun="discussion",
+    fields=(),
+    result=discussion_result,
+    fixed=(("inputs", "dry_run", False),),
+    resumed_note=False,
+)
+
+
+def server_url(environ: Mapping[str, str]) -> str:
+    """Return the GitHub server URL without a trailing slash, github.com by default."""
+    return (environ.get("GITHUB_SERVER_URL") or DEFAULT_SERVER_URL).rstrip("/")
 
 
 def write_outputs(path: str, values: Mapping[str, str]) -> None:
@@ -1586,9 +1843,9 @@ def run_operation(
     repository = required(environ, "GITHUB_REPOSITORY")
     if not REPOSITORY_SHAPE.fullmatch(repository):
         raise ActionError("GITHUB_REPOSITORY is not an owner/name repository slug.")
-    server = (environ.get("GITHUB_SERVER_URL") or DEFAULT_SERVER_URL).rstrip("/")
     output_path = required(environ, "GITHUB_OUTPUT")
-    context = Context(request, repository, server, hostname)
+    expected = operation.expects(environ, repository)
+    context = Context(request, repository, server_url(environ), hostname, expected)
     outcome = operation.idle(request) or requested_outcome(
         operation, request, context, url, environ, sleep, clock
     )
@@ -1599,6 +1856,177 @@ def run_operation(
     if outcome.summary:
         write_summary(required(environ, "GITHUB_STEP_SUMMARY"), outcome.summary)
     return outcome.errors
+
+
+def is_source(value: str) -> bool:
+    """Report whether a value is a repository-relative path on one line."""
+    return is_line(value, MAX_SOURCE_CHARS) and all(
+        part not in ("", ".", "..") for part in value.split("/")
+    )
+
+
+DISCUSSION_RULES: dict[str, tuple[Callable[[str], bool], str]] = {
+    "source": (is_source, "a repository-relative path of 1 to 255 characters"),
+    "repository": (is_repository, "an owner/name repository slug"),
+    "category": (
+        lambda value: is_line(value, MAX_CATEGORY_CHARS),
+        "one printable line of 1 to 100 characters",
+    ),
+    "title": (
+        lambda value: is_line(value, MAX_TITLE_CHARS),
+        "one printable line of 1 to 256 characters",
+    ),
+    "body": (lambda value: len(value) <= MAX_BODY_CHARS, "at most 65536 characters"),
+}
+
+
+def discussion_settings(settings: object, number: int) -> dict[str, str]:
+    """Validate the settings of one manifest entry as the writer will.
+
+    Args:
+        settings: The entry's ``settings`` value.
+        number: The entry's 1-based position, for the error.
+
+    Returns:
+        The settings, in the request's key order.
+
+    Raises:
+        ActionError: The settings do not hold exactly the five strings, or a value
+            breaks its rule.
+    """
+    if (
+        not isinstance(settings, dict)
+        or set(settings) != set(DISCUSSION_SETTINGS)
+        or not all(isinstance(value, str) for value in settings.values())
+    ):
+        raise ActionError(INVALID_DISCUSSION_SETTINGS.format(number=number))
+    for name, (rule, wording) in DISCUSSION_RULES.items():
+        if not rule(settings[name]):
+            raise ActionError(f"manifest-file entry {number} {name} must be {wording}.")
+    return {name: settings[name] for name in DISCUSSION_SETTINGS}
+
+
+def manifest_entry(entry: object, number: int) -> dict:
+    """Validate one manifest entry: the settings of one discussion, or a render error.
+
+    Args:
+        entry: The entry.
+        number: Its 1-based position, for the error.
+
+    Returns:
+        ``{"settings": {...}}`` or ``{"error": "<text>"}``.
+
+    Raises:
+        ActionError: The entry holds anything else.
+    """
+    keys = set(entry) if isinstance(entry, dict) else set()
+    if keys == {"settings"}:
+        return {"settings": discussion_settings(entry["settings"], number)}
+    if keys == {"error"} and isinstance(entry["error"], str) and entry["error"]:
+        return {"error": entry["error"]}
+    raise ActionError(INVALID_MANIFEST_ENTRY.format(number=number))
+
+
+def manifest_entries(manifest_file: str) -> list[dict]:
+    """Read and validate every entry of the manifest the render step wrote.
+
+    Args:
+        manifest_file: Path of the JSON array of entries.
+
+    Returns:
+        The validated entries, in order.
+
+    Raises:
+        ActionError: The file is missing, unreadable or not a JSON array, or an entry
+            is malformed. Nothing is sent then.
+    """
+    if not manifest_file:
+        raise ActionError("manifest-file is empty. Pass the manifest the job rendered.")
+    try:
+        with open(manifest_file, encoding="utf-8") as manifest:
+            document = json.load(manifest)
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        raise ActionError("manifest-file is not a readable JSON manifest.") from None
+    if not isinstance(document, list):
+        raise ActionError("manifest-file must hold a JSON array of entries.")
+    return [manifest_entry(entry, number) for number, entry in enumerate(document, 1)]
+
+
+def publish_discussion(
+    settings: dict[str, str],
+    url: str,
+    environ: Mapping[str, str],
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> tuple[str, ...]:
+    """Ask the writer to create or update one discussion and return its lines.
+
+    Args:
+        settings: The entry's validated settings.
+        url: The release endpoint.
+        environ: The step environment.
+        sleep: Waits between attempts.
+        clock: Returns monotonic seconds.
+
+    Returns:
+        The line naming what the writer did, then the deploy script's lines.
+
+    Raises:
+        ActionError: The writer refused or gave no valid answer in time.
+    """
+    request = {**build_request(DISCUSSION, environ), "settings": settings}
+    hostname = urllib.parse.urlsplit(url).hostname or ""
+    repository = environ.get("GITHUB_REPOSITORY", "")
+    context = Context(request, repository, server_url(environ), hostname)
+    outcome = requested_outcome(
+        DISCUSSION, request, context, url, environ, sleep, clock
+    )
+    return outcome.lines
+
+
+def run_discussions(
+    environ: Mapping[str, str],
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[str, ...]:
+    """Publish the manifest's discussions in order, stopping at the first failure.
+
+    Each ``settings`` entry is its own request, with its own OIDC tokens and retries,
+    and prints its lines once answered, so the discussions before a failure stay
+    published. An ``error`` entry fails the step with its text, as the deploy script's
+    exception did.
+
+    Args:
+        environ: The step environment.
+        sleep: Waits between attempts.
+        clock: Returns monotonic seconds.
+
+    Returns:
+        No late errors; every failure raises.
+
+    Raises:
+        ActionError: The inputs or manifest are invalid, an entry holds a render
+            error, or the writer refused or gave no valid answer in time.
+    """
+    url = release_url(environ.get("OIDC_EXCHANGE_URL", ""))
+    entries = manifest_entries(environ.get("MANIFEST_FILE", ""))
+    if not entries:
+        say(NO_DISCUSSIONS)
+    for entry in entries:
+        if "error" in entry:
+            raise ActionError(entry["error"])
+        for line in publish_discussion(entry["settings"], url, environ, sleep, clock):
+            say(line)
+    return ()
+
+
+COMMANDS: dict[str, Callable[[Mapping[str, str]], tuple[str, ...]]] = {
+    **{
+        command: functools.partial(run_operation, operation)
+        for command, operation in OPERATIONS.items()
+    },
+    "publish-discussions": run_discussions,
+}
 
 
 def main(argv: list[str], environ: Mapping[str, str]) -> int:
@@ -1614,12 +2042,12 @@ def main(argv: list[str], environ: Mapping[str, str]) -> int:
         The process exit code.
     """
     try:
-        operation = OPERATIONS.get(argv[1] if len(argv) == 2 else "")
-        if operation is None:
+        command = COMMANDS.get(argv[1] if len(argv) == 2 else "")
+        if command is None:
             raise ActionError(
-                "Name one release writer operation: " + ", ".join(OPERATIONS) + "."
+                "Name one release writer operation: " + ", ".join(COMMANDS) + "."
             )
-        errors = run_operation(operation, environ)
+        errors = command(environ)
     except ActionError as error:
         say(f"::error::{escape(str(error))}")
         return 1

@@ -1,0 +1,44 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+name: Release writer push files
+description: Ask the organization's CI-Events release writer to commit the files this job staged and push them to its protected branch
+inputs:
+  url:
+    description: Base URL of the OIDC exchange service, from the OIDC_EXCHANGE_URL secret; the action appends /github/release
+    required: true
+  directory:
+    description: Git working tree, relative to the workspace, whose checked-out commit and staged changes the action sends
+    required: false
+    default: "."
+  by-reference:
+    description: true sends each added or modified file as its staged blob ID, which the writer reads from this repository at the run's commit, instead of its bytes; allows up to 1000 files
+    required: false
+    default: "false"
+  repository:
+    description: owner/name of the repository the push must land in, as the repository's grant names it
+    required: false
+    default: ${{ github.repository }}
+  branch:
+    description: Branch the push must land on; empty expects the branch the writer plans for this run
+    required: false
+    default: ""
+outputs:
+  result:
+    description: pushed, up_to_date when the branch already held the change, or unchanged when nothing was staged
+    value: ${{ steps.push.outputs.result }}
+  commit:
+    description: Branch head after the push; empty when nothing was staged
+    value: ${{ steps.push.outputs.commit }}
+runs:
+  using: composite
+  steps:
+    - name: Request the push
+      id: push
+      shell: bash
+      env:
+        OIDC_EXCHANGE_URL: ${{ inputs.url }}
+        DIRECTORY: ${{ inputs.directory }}
+        BY_REFERENCE: ${{ inputs.by-reference }}
+        REPOSITORY: ${{ inputs.repository }}
+        BRANCH: ${{ inputs.branch }}
+      run: python3 -I "$GITHUB_ACTION_PATH/../release_writer.py" push-files

@@ -230,12 +230,57 @@ protected source branch, pinning `_code_freeze.yml` by commit SHA, in the named 
 - A retry of the same run resumes the same freeze, so it creates no second branch or PR.
 - The run prints the same `version=`, already-points and `Created|Updated pull request` lines
   as the in-repository freeze did. The notification job and its Slack message are unchanged.
+  It announces the freeze whenever the release branch is set, also when a follow-up step the
+  writer ran after the freeze failed.
 
 Validate locally with:
 
 ```sh
 python3 -m pytest -q tests/test_release_writer.py tests/test_code_freeze_workflow.py
 actionlint .github/workflows/_code_freeze.yml .github/workflows/pre-flight.yml
+```
+
+## Releases
+
+`_release_bump.yml`, `_release_finalize.yml` and `_release_library.yml` hold no release
+credential. The same CI-Events release writer, through the
+[release writer actions](.github/actions/release-writer/README.md), commits the version bump and
+publishes the tag and GitHub release.
+
+- The calling `bump` job grants `contents: read` and `id-token: write`. The calling `finalize`
+  job grants `contents: read`, `pull-requests: read` and `id-token: write`. Both pass the
+  `OIDC_EXCHANGE_URL` secret. `_release_library.yml` passes it on.
+- `app-id`, `BOT_KEY` and `RELEASE_APP_PRIVATE_KEY` are gone.
+- A `validate-only` rehearsal computes the bump and renders the release payload locally. It
+  sends no request and needs no secret.
+- A dispatch dry run asks the writer for the bump plan and renders the release payload.
+- A live run asks the writer for the bump, then for the release with the rendered notes.
+- The writer lands the bump directly, or leaves its PR for review, as the repository's grant
+  says. It also decides whether to pin the tag before the release. `release-environment` still
+  only selects the job environment.
+
+Validate locally with:
+
+```sh
+python3 -m pytest -q tests/test_release_writer_bump.py tests/test_release_writer_publish.py \
+  tests/test_release_identity.py tests/test_release_finalize.py
+```
+
+This repository's own `release.yml` holds no credential either. On each push to `main` it asks
+the release writer, through the
+[`release-writer/release-please`](.github/actions/release-writer/README.md#release-writerrelease-please)
+action, to run `googleapis/release-please-action` v4.4.1 with `release-type: simple` as
+`svcnvidia-nemo-ci`, the identity the `main` environment's `PAT` held. Other repositories use
+the same action,
+[`release-writer/push-files`](.github/actions/release-writer/README.md#release-writerpush-files)
+for jobs that commit generated files to a protected branch, and
+[`release-writer/publish-discussions`](.github/actions/release-writer/README.md#release-writerpublish-discussions)
+for docs sites that post their articles to GitHub Discussions.
+
+```sh
+python3 -m pytest -q tests/test_release_writer_push_files.py \
+  tests/test_release_writer_release_please.py \
+  tests/test_release_writer_publish_discussions.py
 ```
 
 ## OIDC exchange tokens
@@ -256,10 +301,11 @@ sent. A caller that moves to this revision must:
 - grant `id-token: write` to the calling job, next to `contents: read`. Without it GitHub
   rejects the nested job's permissions before any job starts, so the caller gets no run at all:
   `alert-on-failure` never runs and no Slack alert is sent;
-- pass the `OIDC_EXCHANGE_URL` secret and drop `ROSTER_TOKEN` and `NVIDIA_MANAGEMENT_ORG_PAT`.
-  A caller that keeps passing only the PATs keeps today's lookups (see below);
-- drop `membership_app_id`, `protected-pr-app`, `MEMBERSHIP_APP_PRIVATE_KEY` and
-  `PR_AUTOMATION_SIGNING_KEY`, which this workflow no longer accepts.
+- pass the `OIDC_EXCHANGE_URL` secret and drop `ROSTER_TOKEN`. A caller that keeps passing only
+  `ROSTER_TOKEN` keeps today's roster lookup (see below);
+- drop `NVIDIA_MANAGEMENT_ORG_PAT`, `membership_app_id`, `protected-pr-app`,
+  `MEMBERSHIP_APP_PRIVATE_KEY` and `PR_AUTOMATION_SIGNING_KEY`, which this workflow no longer
+  accepts.
 
 ```yaml
 validate-codeowners-membership:
@@ -272,10 +318,9 @@ validate-codeowners-membership:
     SLACK_TEAM_CHANNEL_WEBHOOK: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}
 ```
 
-With `OIDC_EXCHANGE_URL`, the service answers both lookups even when a PAT is also passed. A
-caller without it keeps both lookups on the existing secrets, unchanged:
-`NVIDIA_MANAGEMENT_ORG_PAT` expands teams, and `ROSTER_TOKEN` (or `NVIDIA_MANAGEMENT_ORG_PAT`)
-reads the roster.
+With `OIDC_EXCHANGE_URL`, the service answers both lookups even when `ROSTER_TOKEN` is also
+passed. A caller without it keeps the roster lookup on `ROSTER_TOKEN`, unchanged, but can no
+longer expand teams: the expand job fails when CODEOWNERS names a team.
 
 ## Pre-flight SSO membership
 

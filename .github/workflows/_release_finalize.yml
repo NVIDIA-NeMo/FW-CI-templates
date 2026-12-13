@@ -14,6 +14,14 @@
 
 name: "Release: finalize (GH release + docs + notify)"
 
+# A live release asks the organization's CI-Events release writer, which holds
+# the release credential, to tag the release commit and publish the GitHub
+# release with the notes this workflow renders. The writer only acts for a
+# caller its policy names: the caller's release workflow on its protected
+# branch, pinning this workflow by commit SHA, in the named environment.
+# Rehearsals render the release payload with the job token and send no request.
+# The calling job must grant id-token: write and pull-requests: read.
+
 defaults:
   run:
     shell: bash -x -e -u -o pipefail {0}
@@ -142,18 +150,13 @@ on:
         required: false
         type: string
         default: "./"
-      app-id:
-        type: string
-        required: false
-        description: GitHub App ID for minting the bot token used by create-gh-release.
       release-environment:
         type: string
         required: false
-        description: Environment with RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY for production. Rehearsals use the caller's read-only job token.
+        description: Protected environment a live release runs in; the release writer policy names it.
     secrets:
-      BOT_KEY:
-        required: false
-      RELEASE_APP_PRIVATE_KEY:
+      OIDC_EXCHANGE_URL:
+        description: Base URL of the organization's OIDC exchange service, which also routes release writer requests; rehearsals need none
         required: false
       SLACK_WEBHOOK:
         required: false
@@ -179,6 +182,10 @@ on:
 jobs:
   create-gh-release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
     environment:
       name: ${{ (inputs.validate-only || inputs.dry-run) && 'public' || inputs.release-environment || 'main' }}
       deployment: false
@@ -193,20 +200,11 @@ jobs:
       VERSION: ${{ inputs.release-version }}
       TAG_PREFIX: ${{ inputs.gh-release-tag-prefix || '' }}
     steps:
-      - name: Create caller-supplied App token
-        if: inputs.release-environment == ''
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
-        id: app-token
-        with:
-          app-id: ${{ inputs.app-id }}
-          private-key: ${{ secrets.BOT_KEY }}
-
       - name: Checkout repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           path: ${{ github.run_id }}
           ref: ${{ inputs.release-ref }}
-          token: ${{ steps.app-token.outputs.token || github.token }}
           persist-credentials: false
           fetch-depth: 0
           fetch-tags: true
@@ -242,7 +240,7 @@ jobs:
         if: inputs.gh-release-use-changelog-builder == true
         uses: mikepenz/release-changelog-builder-action@6faf020194b7c8853f9e55c4fd92e40b02122a04 # v6.1.0
         env:
-          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           configuration: ${{ github.run_id }}/${{ inputs.gh-release-changelog-config }}
           owner: ${{ github.repository_owner }}
@@ -312,89 +310,16 @@ jobs:
                   )
           printf '%s\n' "$PAYLOAD" > payload.txt
 
-      - name: Require protected release dispatch
-        if: inputs.release-environment != '' && !inputs.validate-only && !inputs.dry-run
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
-            echo "::error::Dispatch production releases from the default branch."
-            exit 1
-          fi
-
-      - name: Create protected release token
-        if: inputs.release-environment != '' && !inputs.validate-only && !inputs.dry-run
-        id: release-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ vars.RELEASE_APP_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          permission-contents: write
-
-      - name: Pin protected release tag
-        if: inputs.release-environment != '' && !inputs.validate-only && !inputs.dry-run
-        working-directory: ${{ github.run_id }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ steps.release-token.outputs.token }}
-          RELEASE_SHA: ${{ inputs.release-ref }}
-        run: |
-          tag_ref="refs/tags/${TAG_PREFIX}v${VERSION}"
-          if [[ ! "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]] || ! git check-ref-format "$tag_ref"; then
-            echo "::error::Protected publication requires a full release SHA and a valid tag."
-            exit 1
-          fi
-          remote_git=(git -c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential')
-          if "${remote_git[@]}" push origin "$RELEASE_SHA:$tag_ref"; then
-            exit 0
-          fi
-          "${remote_git[@]}" fetch --no-tags origin "$tag_ref"
-          existing_sha=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
-          if [[ "$existing_sha" != "$RELEASE_SHA" ]]; then
-            echo "::error::$tag_ref already points to $existing_sha. Expected $RELEASE_SHA."
-            exit 1
-          fi
-
-      - name: Publish GitHub release
+      - name: Request the GitHub release
         if: ${{ !inputs.validate-only && !inputs.dry-run }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ steps.release-token.outputs.token || steps.app-token.outputs.token }}
-          ROOT_DIR: ${{ inputs.root-dir }}
-        run: |
-          checkout="$GITHUB_WORKSPACE/$GITHUB_RUN_ID"
-          cd "$checkout/$ROOT_DIR"
-          api="repos/$GITHUB_REPOSITORY"
-          response=$(mktemp)
-          trap 'rm -f -- "$response"' EXIT
-
-          if gh api --method POST "$api/releases" --input payload.txt > "$response"; then
-            jq -er '.html_url' "$response"
-            exit 0
-          fi
-          if ! jq -e '(.status == null or (.status | tostring) == "422")
-            and (.errors | type == "array" and length > 0 and all(.[];
-              .resource == "Release" and .field == "tag_name" and .code == "already_exists"))' \
-            "$response" > /dev/null; then
-            echo "::error::GitHub release creation failed."
-            exit 1
-          fi
-
-          tag=$(jq -er '.tag_name | @uri' payload.txt)
-          gh api "$api/releases/tags/$tag" > "$response"
-          if ! jq -e --slurpfile expected payload.txt '
-            .tag_name == $expected[0].tag_name and .draft == $expected[0].draft
-            and .prerelease == $expected[0].prerelease' "$response" > /dev/null; then
-            echo "::error::The existing GitHub release does not match the requested tag or publication state."
-            exit 1
-          fi
-          expected_sha=$(git -C "$checkout" rev-parse --verify 'HEAD^{commit}')
-          tag_sha=$(gh api "$api/commits/refs%2Ftags%2F$tag" --jq '.sha')
-          if [[ "$tag_sha" != "$expected_sha" ]]; then
-            echo "::error::The existing release tag resolves to $tag_sha. Expected $expected_sha."
-            exit 1
-          fi
-          jq -er '.html_url' "$response"
+        uses: $/.github/actions/release-writer/publish-release
+        with:
+          url: ${{ secrets.OIDC_EXCHANGE_URL }}
+          release-ref: ${{ inputs.release-ref }}
+          release-version: ${{ inputs.release-version }}
+          library-name: ${{ inputs.library-name }}
+          tag-prefix: ${{ inputs.gh-release-tag-prefix }}
+          payload-file: ${{ github.run_id }}/${{ inputs.root-dir }}/payload.txt
 
   build-docs:
     needs: [create-gh-release]

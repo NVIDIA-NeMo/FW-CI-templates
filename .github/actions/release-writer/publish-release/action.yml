@@ -1,0 +1,45 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+name: Release writer GitHub release
+description: Ask the organization's CI-Events release writer to tag a release and publish its GitHub release
+inputs:
+  url:
+    description: Base URL of the OIDC exchange service, from the OIDC_EXCHANGE_URL secret; the action appends /github/release
+    required: true
+  release-ref:
+    description: Full commit SHA the release tag points to
+    required: true
+  release-version:
+    description: Version being released
+    required: true
+  library-name:
+    description: Library name used in the release title
+    required: true
+  tag-prefix:
+    description: Prefix prepended as is to the v<version> tag
+    required: false
+    default: ""
+  payload-file:
+    description: Path of the release payload the workflow rendered; its body becomes the release notes
+    required: true
+outputs:
+  tag:
+    description: Release tag
+    value: ${{ steps.release.outputs.tag }}
+  html-url:
+    description: URL of the GitHub release
+    value: ${{ steps.release.outputs.html-url }}
+runs:
+  using: composite
+  steps:
+    - name: Request the GitHub release
+      id: release
+      shell: bash
+      env:
+        OIDC_EXCHANGE_URL: ${{ inputs.url }}
+        RELEASE_REF: ${{ inputs.release-ref }}
+        RELEASE_VERSION: ${{ inputs.release-version }}
+        LIBRARY_NAME: ${{ inputs.library-name }}
+        TAG_PREFIX: ${{ inputs.tag-prefix }}
+        PAYLOAD_FILE: ${{ inputs.payload-file }}
+      run: python3 -I "$GITHUB_ACTION_PATH/../release_writer.py" publish-release

@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/_validate_codeowners_membership.yml"
 SSO_ACTION = ROOT / ".github/actions/check-nvidia-sso/action.yml"
 CLIENT_SCRIPT = ROOT / ".github/actions/oidc-request/oidc_request.py"
+ORG_PAT = "NVIDIA_MANAGEMENT_ORG_PAT"
 CHECKOUT = "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803"
 TOKEN_PATH_IF = "needs.expand-codeowners-teams.outputs.roster_source != 'exchange'"
 EXCHANGE_PATH_IF = "needs.expand-codeowners-teams.outputs.roster_source == 'exchange'"
@@ -344,10 +345,23 @@ def test_token_path_keeps_todays_roster_lookup():
     assert check["uses"] == "./ci-templates/.github/actions/check-nvidia-sso"
     assert check["with"] == {
         "username": "${{ matrix.username }}",
-        "github_token": "${{ secrets.ROSTER_TOKEN || secrets.NVIDIA_MANAGEMENT_ORG_PAT }}",
+        "github_token": "${{ secrets.ROSTER_TOKEN }}",
     }
     for is_org_member in ("true", "false", ""):
         assert fail_step_runs({"check-sso": is_org_member}) == (is_org_member != "true")
+
+
+def test_workflow_takes_no_org_pat():
+    """Declare no NVIDIA_MANAGEMENT_ORG_PAT secret and read it in no job, step or condition."""
+    workflow = manifest(WORKFLOW)
+    assert ORG_PAT not in workflow["on"]["workflow_call"]["secrets"]
+    for name, job in workflow["jobs"].items():
+        assert ORG_PAT not in json.dumps(
+            {k: v for k, v in job.items() if k != "steps"}
+        ), name
+        for step in job["steps"]:
+            assert ORG_PAT not in json.dumps(step), (name, step.get("name"))
+    assert ORG_PAT not in WORKFLOW.read_text()
 
 
 def test_job_graph_report_and_alert_are_unchanged():
@@ -362,7 +376,6 @@ def test_job_graph_report_and_alert_are_unchanged():
     contract = workflow["on"]["workflow_call"]["secrets"]
     assert {name: spec["required"] for name, spec in contract.items()} == {
         "OIDC_EXCHANGE_URL": "false",
-        "NVIDIA_MANAGEMENT_ORG_PAT": "false",
         "ROSTER_TOKEN": "false",
         "SLACK_TEAM_CHANNEL_WEBHOOK": "false",
     }

@@ -1,0 +1,78 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+name: Release writer release-please
+description: Ask the organization's CI-Events release writer to run release-please for this repository and set the outputs googleapis/release-please-action sets
+inputs:
+  url:
+    description: Base URL of the OIDC exchange service, from the OIDC_EXCHANGE_URL secret; the action appends /github/release
+    required: true
+outputs:
+  releases_created:
+    description: true when release-please created at least one GitHub release
+    value: ${{ steps.release.outputs.releases_created }}
+  paths_released:
+    description: JSON array of the paths released
+    value: ${{ steps.release.outputs.paths_released }}
+  release_created:
+    description: true when the root path was released
+    value: ${{ steps.release.outputs.release_created }}
+  id:
+    description: GitHub release ID of the root release
+    value: ${{ steps.release.outputs.id }}
+  name:
+    description: Name of the root release
+    value: ${{ steps.release.outputs.name }}
+  tag_name:
+    description: Tag of the root release
+    value: ${{ steps.release.outputs.tag_name }}
+  sha:
+    description: Commit SHA the root release tags
+    value: ${{ steps.release.outputs.sha }}
+  body:
+    description: Release notes of the root release
+    value: ${{ steps.release.outputs.body }}
+  html_url:
+    description: URL of the root GitHub release
+    value: ${{ steps.release.outputs.html_url }}
+  draft:
+    description: Whether the root release is a draft
+    value: ${{ steps.release.outputs.draft }}
+  upload_url:
+    description: Asset upload URL of the root release
+    value: ${{ steps.release.outputs.upload_url }}
+  path:
+    description: Path of the root release
+    value: ${{ steps.release.outputs.path }}
+  version:
+    description: Version of the root release
+    value: ${{ steps.release.outputs.version }}
+  major:
+    description: Major version of the root release
+    value: ${{ steps.release.outputs.major }}
+  minor:
+    description: Minor version of the root release
+    value: ${{ steps.release.outputs.minor }}
+  patch:
+    description: Patch version of the root release
+    value: ${{ steps.release.outputs.patch }}
+  prNumber:
+    description: Number of the release PR the root release came from
+    value: ${{ steps.release.outputs.prNumber }}
+  prs_created:
+    description: true when release-please created or updated a release PR
+    value: ${{ steps.release.outputs.prs_created }}
+  pr:
+    description: JSON of the first release PR
+    value: ${{ steps.release.outputs.pr }}
+  prs:
+    description: JSON array of every release PR
+    value: ${{ steps.release.outputs.prs }}
+runs:
+  using: composite
+  steps:
+    - name: Request the release-please run
+      id: release
+      shell: bash
+      env:
+        OIDC_EXCHANGE_URL: ${{ inputs.url }}
+      run: python3 -I "$GITHUB_ACTION_PATH/../release_writer.py" release-please

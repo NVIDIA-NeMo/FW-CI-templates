@@ -266,6 +266,20 @@ python3 -m pytest -q tests/test_release_writer_bump.py tests/test_release_writer
   tests/test_release_identity.py tests/test_release_finalize.py
 ```
 
+This repository's own `release.yml` holds no credential either. On each push to `main` it asks
+the release writer, through the
+[`release-writer/release-please`](.github/actions/release-writer/README.md#release-writerrelease-please)
+action, to run `googleapis/release-please-action` v4.4.1 with `release-type: simple` as
+`svcnvidia-nemo-ci`, the identity the `main` environment's `PAT` held. Other repositories use
+the same action, and
+[`release-writer/push-files`](.github/actions/release-writer/README.md#release-writerpush-files)
+for jobs that commit generated files to a protected branch.
+
+```sh
+python3 -m pytest -q tests/test_release_writer_push_files.py \
+  tests/test_release_writer_release_please.py
+```
+
 ## OIDC exchange tokens
 
 Use [OIDC exchange token](.github/actions/oidc-exchange/README.md) to get a short-lived GitHub App

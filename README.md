@@ -353,16 +353,19 @@ The `sso_users_filename` input is still accepted and unused.
 
 ## NVSkills CI requests
 
-`_nvskills_request.yml` requests NVSkills CI on a `/nvskills-ci` comment or a signature push. Its
-job `request` has the same condition and concurrency group as the NVSkills `team-request.yml`.
-The organization's OIDC exchange service holds the dispatch credential, replays that workflow's
-checks and dispatches NVSkills CI. The job prints the service's summary, writes it to the step
-summary and fails only when the request was refused.
+`_nvskills_request.yml` requests NVSkills CI on a dispatched `/nvskills-ci` request or a
+signature push. A maintainer's `/nvskills-ci` comment makes the organization's automation dispatch
+the calling workflow with the pull request number and the comment ID. The organization's OIDC
+exchange service holds the dispatch credential, checks the requester and the pull request and
+dispatches NVSkills CI. The job prints the service's summary, writes it to the step summary and
+fails only when the request was refused.
 
-The calling workflow keeps its path and triggers and its job `request`, so the checks stay
-`request / request` and `request`. Its job grants `contents: read` and `id-token: write`, pins
-the workflow by full commit SHA and passes the `OIDC_EXCHANGE_URL` secret instead of
-`NVSKILLS_CI_DISPATCH_TOKEN`. See the example caller at the top of the workflow.
+The calling workflow keeps its path, its `push` trigger and its job `request`, so the checks stay
+`request / request` and `request`. It replaces its `issue_comment` trigger with `workflow_dispatch`
+inputs `pr_number` and `comment_id` and passes them as `pr-number` and `comment-id`; a dispatched
+run fails unless both are positive integers. Its job grants `contents: read` and
+`id-token: write`, pins the workflow by full commit SHA and passes the `OIDC_EXCHANGE_URL` secret
+instead of `NVSKILLS_CI_DISPATCH_TOKEN`. See the example caller at the top of the workflow.
 
 ## CI failure notifications
 

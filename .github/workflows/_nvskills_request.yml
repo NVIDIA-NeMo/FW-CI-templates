@@ -1,11 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Requests NVSkills CI for a pull request on a `/nvskills-ci` comment or a
-# signature push. The organization's OIDC exchange service holds the dispatch
-# credential, checks the requester and the pull request, and dispatches
-# NVSkills CI for this run. The job prints the service's summary, writes it to
-# the step summary and fails only when the service refused the request.
+# Requests NVSkills CI for a pull request on a dispatched `/nvskills-ci`
+# request or a signature push. A maintainer's `/nvskills-ci` comment makes the
+# organization's automation dispatch the caller with the pull request number
+# and the comment ID. The organization's OIDC exchange service holds the
+# dispatch credential, checks the requester and the pull request, and
+# dispatches NVSkills CI for this run. The job prints the service's summary,
+# writes it to the step summary and fails only when the service refused the
+# request.
 #
 # The service acts only for a caller its policy names: the repository's
 # requester workflow, pinning this workflow by full commit SHA. Keep the caller
@@ -16,16 +19,22 @@
 # name: Request NVSkills CI
 #
 # on:
-#   issue_comment:
-#     types: [created]
+#   workflow_dispatch:
+#     inputs:
+#       pr_number:
+#         description: Pull request number of the /nvskills-ci comment
+#         required: true
+#         type: string
+#       comment_id:
+#         description: ID of the /nvskills-ci comment
+#         required: true
+#         type: string
 #   push:
 #
 # jobs:
 #   request:
 #     if: >
-#       (github.event_name == 'issue_comment' &&
-#         github.event.issue.pull_request &&
-#         startsWith(github.event.comment.body, '/nvskills-ci')) ||
+#       github.event_name == 'workflow_dispatch' ||
 #       (github.event_name == 'push' &&
 #         github.actor == (vars.NVSKILLS_SIGNATURE_PUSH_ACTOR || 'nv-skills-ci[bot]') &&
 #         startsWith(github.event.head_commit.message, vars.NVSKILLS_SIGNATURE_COMMIT_TITLE || 'Attach NVSkills validation signatures'))
@@ -33,12 +42,26 @@
 #       contents: read
 #       id-token: write
 #     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_nvskills_request.yml@<full commit SHA>
+#     with:
+#       pr-number: ${{ inputs.pr_number }}
+#       comment-id: ${{ inputs.comment_id }}
 #     secrets:
 #       OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
 name: Request NVSkills CI
 
 on:
   workflow_call:
+    inputs:
+      pr-number:
+        description: Pull request number of a dispatched /nvskills-ci request; empty for a push run
+        type: string
+        required: false
+        default: ""
+      comment-id:
+        description: Comment ID of a dispatched /nvskills-ci request; empty for a push run
+        type: string
+        required: false
+        default: ""
     secrets:
       OIDC_EXCHANGE_URL:
         description: "Base URL of the organization's OIDC exchange service"
@@ -49,9 +72,7 @@ permissions: {}
 jobs:
   request:
     if: >
-      (github.event_name == 'issue_comment' &&
-        github.event.issue.pull_request &&
-        startsWith(github.event.comment.body, '/nvskills-ci')) ||
+      github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' &&
         github.actor == (vars.NVSKILLS_SIGNATURE_PUSH_ACTOR || 'nv-skills-ci[bot]') &&
         startsWith(github.event.head_commit.message, vars.NVSKILLS_SIGNATURE_COMMIT_TITLE || 'Attach NVSkills validation signatures'))
@@ -60,12 +81,28 @@ jobs:
       contents: read
       id-token: write
     concurrency:
-      group: nvskills-ci-request-${{ github.repository }}-${{ github.event.issue.number || github.sha }}
+      group: nvskills-ci-request-${{ github.repository }}-${{ inputs.pr-number || github.sha }}
       cancel-in-progress: true
     steps:
+      - name: Validate the dispatched request
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          PR_NUMBER: ${{ inputs.pr-number }}
+          COMMENT_ID: ${{ inputs.comment-id }}
+        run: |
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]{0,17}$ ]]; then
+            echo "::error::Input pr-number must be a positive integer pull request number."
+            exit 1
+          fi
+          if [[ ! "$COMMENT_ID" =~ ^[1-9][0-9]{0,17}$ ]]; then
+            echo "::error::Input comment-id must be a positive integer comment ID."
+            exit 1
+          fi
+
       - name: Request NVSkills CI
         uses: $/.github/actions/oidc-request/nvskills-ci
         with:
           url: ${{ secrets.OIDC_EXCHANGE_URL }}
-          issue-number: ${{ github.event.issue.number }}
-          comment-id: ${{ github.event.comment.id }}
+          issue-number: ${{ inputs.pr-number }}
+          comment-id: ${{ inputs.comment-id }}

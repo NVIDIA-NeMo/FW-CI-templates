@@ -201,7 +201,7 @@ jobs:
       TAG_PREFIX: ${{ inputs.gh-release-tag-prefix || '' }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           path: ${{ github.run_id }}
           ref: ${{ inputs.release-ref }}
@@ -323,7 +323,7 @@ jobs:
 
   build-docs:
     needs: [create-gh-release]
-    uses: ./.github/workflows/_build_docs.yml
+    uses: $/.github/workflows/_build_docs.yml
     permissions:
       contents: read
     if: |

@@ -278,6 +278,10 @@ on:
         required: false
       S3_BUCKET_NAME:
         required: false
+      GH_TOKEN:
+        required: false
+      SLACK_WEBHOOK:
+        required: false
 
 jobs:
   validate-inputs:
@@ -295,7 +299,7 @@ jobs:
 
   bump:
     needs: validate-inputs
-    uses: ./.github/workflows/_release_bump.yml
+    uses: $/.github/workflows/_release_bump.yml
     permissions:
       contents: read
       id-token: write
@@ -313,11 +317,12 @@ jobs:
       has-src-dir: ${{ inputs.has-src-dir }}
       packaging: ${{ inputs.packaging }}
       root-dir: ${{ inputs.root-dir }}
-    secrets: inherit
+    secrets:
+      OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
 
   build-test-publish-wheel:
     needs: bump
-    uses: ./.github/workflows/_build_test_publish_wheel.yml
+    uses: $/.github/workflows/_build_test_publish_wheel.yml
     permissions:
       contents: read
     if: |
@@ -345,11 +350,16 @@ jobs:
       container-options: ${{ inputs.container-options }}
       build-wheel-env: ${{ inputs.build-wheel-env }}
       extra-no-build-isolation-packages: ${{ inputs.extra-no-build-isolation-packages }}
-    secrets: inherit
+    secrets:
+      GH_TOKEN: ${{ secrets.GH_TOKEN }}
+      TWINE_USERNAME: ${{ secrets.TWINE_USERNAME }}
+      TWINE_PASSWORD: ${{ secrets.TWINE_PASSWORD }}
+      SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
+      SLACK_WEBHOOK_ADMIN: ${{ secrets.SLACK_WEBHOOK_ADMIN }}
 
   finalize:
     needs: [bump, build-test-publish-wheel]
-    uses: ./.github/workflows/_release_finalize.yml
+    uses: $/.github/workflows/_release_finalize.yml
     permissions:
       contents: read
       pull-requests: read
@@ -388,4 +398,14 @@ jobs:
       docs-no-extras: ${{ inputs.docs-no-extras }}
       notify-emails: ${{ inputs.notify-emails }}
       root-dir: ${{ inputs.root-dir }}
-    secrets: inherit
+    secrets:
+      OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
+      SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
+      AWS_ASSUME_ROLE_ARN: ${{ secrets.AWS_ASSUME_ROLE_ARN }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AKAMAI_HOST: ${{ secrets.AKAMAI_HOST }}
+      AKAMAI_CLIENT_TOKEN: ${{ secrets.AKAMAI_CLIENT_TOKEN }}
+      AKAMAI_CLIENT_SECRET: ${{ secrets.AKAMAI_CLIENT_SECRET }}
+      AKAMAI_ACCESS_TOKEN: ${{ secrets.AKAMAI_ACCESS_TOKEN }}
+      S3_BUCKET_NAME: ${{ secrets.S3_BUCKET_NAME }}

@@ -113,9 +113,10 @@ jobs:
       HAS_LABEL: ${{ github.event.label.name == 'Run CICD' }}
     steps:
       - name: Checkout
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Validate PR mirror ref
         if: startsWith(github.ref, 'refs/heads/pull-request/')
@@ -208,7 +209,7 @@ jobs:
           echo "main=$force_run_all" | tee -a "$GITHUB_OUTPUT"
 
       - name: Checkout workflow helpers
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ inputs.workflow_ref || job.workflow_sha }}

@@ -995,10 +995,7 @@ def test_unexpected_errors_print_only_their_type(monkeypatch, capsys):
 
 NVSKILLS_WORKFLOW = ROOT / ".github/workflows/_nvskills_request.yml"
 PREFLIGHT_WORKFLOW = ROOT / ".github/workflows/_cicd_preflight.yml"
-TEAM_REQUEST_IF = (
-    "(github.event_name == 'issue_comment' &&\n"
-    "  github.event.issue.pull_request &&\n"
-    "  startsWith(github.event.comment.body, '/nvskills-ci')) ||\n"
+SIGNATURE_PUSH_IF = (
     "(github.event_name == 'push' &&\n"
     "  github.actor == (vars.NVSKILLS_SIGNATURE_PUSH_ACTOR || 'nv-skills-ci[bot]') &&\n"
     "  startsWith(github.event.head_commit.message, vars.NVSKILLS_SIGNATURE_COMMIT_TITLE "
@@ -1075,32 +1072,104 @@ def test_action_manifests_pass_inputs_as_data():
     assert CLIENT.AUDIENCE == "nvidia-nemo-oidc-exchange"
 
 
-def test_nvskills_workflow_keeps_todays_job():
-    """Keep the team-request job's name, condition and concurrency, with an OIDC grant only."""
+def test_nvskills_workflow_runs_on_dispatch_or_signature_push():
+    """Run on a dispatch or today's signature push, with an OIDC grant only."""
     workflow = manifest(NVSKILLS_WORKFLOW)
     contract = workflow["on"]["workflow_call"]
-    assert set(contract) == {"secrets"}
+    assert set(contract) == {"inputs", "secrets"}
+    assert {
+        name: (spec["type"], spec["required"], spec["default"])
+        for name, spec in contract["inputs"].items()
+    } == {
+        "pr-number": ("string", "false", ""),
+        "comment-id": ("string", "false", ""),
+    }
     assert {name: spec["required"] for name, spec in contract["secrets"].items()} == {
         "OIDC_EXCHANGE_URL": "true"
     }
     assert workflow["permissions"] == {}
     ((name, job),) = workflow["jobs"].items()
     assert name == "request"
-    assert job["if"] == TEAM_REQUEST_IF
+    assert (
+        job["if"] == "github.event_name == 'workflow_dispatch' || " + SIGNATURE_PUSH_IF
+    )
     assert job["runs-on"] == "ubuntu-latest"
     assert job["permissions"] == {"contents": "read", "id-token": "write"}
     assert job["concurrency"] == {
         "group": "nvskills-ci-request-${{ github.repository }}-"
-        "${{ github.event.issue.number || github.sha }}",
+        "${{ inputs.pr-number || github.sha }}",
         "cancel-in-progress": "true",
     }
-    (step,) = job["steps"]
-    assert step["uses"] == "$/.github/actions/oidc-request/nvskills-ci"
-    assert step["with"] == {
-        "url": "${{ secrets.OIDC_EXCHANGE_URL }}",
-        "issue-number": "${{ github.event.issue.number }}",
-        "comment-id": "${{ github.event.comment.id }}",
+    validate, request = job["steps"]
+    assert validate["if"] == "github.event_name == 'workflow_dispatch'"
+    assert validate["env"] == {
+        "PR_NUMBER": "${{ inputs.pr-number }}",
+        "COMMENT_ID": "${{ inputs.comment-id }}",
     }
+    assert "if" not in request
+    assert request["uses"] == "$/.github/actions/oidc-request/nvskills-ci"
+    assert request["with"] == {
+        "url": "${{ secrets.OIDC_EXCHANGE_URL }}",
+        "issue-number": "${{ inputs.pr-number }}",
+        "comment-id": "${{ inputs.comment-id }}",
+    }
+
+
+def validate_dispatch(pr_number, comment_id):
+    """Run the workflow's dispatch validation step with the given inputs."""
+    (step,) = [
+        step
+        for step in manifest(NVSKILLS_WORKFLOW)["jobs"]["request"]["steps"]
+        if step["name"] == "Validate the dispatched request"
+    ]
+    assert step["shell"] == "bash"
+    return subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+        env={
+            "PATH": os.environ["PATH"],
+            "PR_NUMBER": pr_number,
+            "COMMENT_ID": comment_id,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_dispatch_validation_accepts_numeric_ids():
+    """Pass a dispatch whose pull request number and comment ID the client sends."""
+    result = validate_dispatch("812", "3456789012")
+    assert result.returncode == 0
+    assert result.stdout == ""
+
+
+BAD_PR_NUMBER = (
+    "::error::Input pr-number must be a positive integer pull request number.\n"
+)
+BAD_COMMENT_ID = "::error::Input comment-id must be a positive integer comment ID.\n"
+
+
+@pytest.mark.parametrize(
+    ("pr_number", "comment_id", "message"),
+    [
+        ("", "3456789012", BAD_PR_NUMBER),
+        ("0", "3456789012", BAD_PR_NUMBER),
+        ("812abc", "3456789012", BAD_PR_NUMBER),
+        ("812\n3", "3456789012", BAD_PR_NUMBER),
+        (" 812", "3456789012", BAD_PR_NUMBER),
+        ("1" * 19, "3456789012", BAD_PR_NUMBER),
+        ("abc", "", BAD_PR_NUMBER),
+        ("812", "", BAD_COMMENT_ID),
+        ("812", "-1", BAD_COMMENT_ID),
+        ("812", "1e3", BAD_COMMENT_ID),
+        ("812", "$(id)", BAD_COMMENT_ID),
+    ],
+)
+def test_dispatch_validation_fails_on_a_non_numeric_id(pr_number, comment_id, message):
+    """Fail a dispatch with an ID the client would drop, naming the input and not its value."""
+    result = validate_dispatch(pr_number, comment_id)
+    assert result.returncode == 1
+    assert result.stdout == message
 
 
 def test_preflight_asks_the_service_and_keeps_is_member():

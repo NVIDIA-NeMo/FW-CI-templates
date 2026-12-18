@@ -171,7 +171,7 @@ jobs:
     steps:
       - name: Checkout repository
         if: env.IS_INERT == 'true'
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           path: ${{ github.run_id }}
           persist-credentials: false

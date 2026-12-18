@@ -14,7 +14,7 @@ jobs:
   contract-tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -25,7 +25,7 @@ jobs:
 
   legacy-build-test:
     needs: contract-tests
-    uses: ./.github/workflows/_build_test_publish_wheel.yml
+    uses: $/.github/workflows/_build_test_publish_wheel.yml
     with:
       python-package: fw_ci_templates_smoke
       root-dir: tests/fixtures/wheel-project/
@@ -34,14 +34,14 @@ jobs:
 
   artifact-only-build-test:
     needs: legacy-build-test
-    uses: ./.github/workflows/_build_test_wheel.yml
+    uses: $/.github/workflows/_build_test_wheel.yml
     with:
       python-package: fw_ci_templates_smoke
       root-dir: tests/fixtures/wheel-project/
 
   legacy-skip-test:
     needs: artifact-only-build-test
-    uses: ./.github/workflows/_build_test_publish_wheel.yml
+    uses: $/.github/workflows/_build_test_publish_wheel.yml
     with:
       python-package: fw_ci_templates_smoke
       root-dir: tests/fixtures/wheel-project/

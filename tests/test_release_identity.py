@@ -129,6 +129,15 @@ def test_jobs_grant_only_read_access_and_an_oidc_token():
     assert builder["env"] == {"GITHUB_TOKEN": "${{ github.token }}"}
 
 
+def secrets_read(name):
+    """Return the secrets a workflow and the workflows it calls in this repository read."""
+    text = (WORKFLOWS / name).read_text()
+    names = set(re.findall(r"secrets\.(\w+)", text))
+    for called in re.findall(r"uses: [.$]/\.github/workflows/(\S+)", text):
+        names |= secrets_read(called)
+    return names
+
+
 def test_library_grants_each_job_what_its_workflow_needs():
     """Replace the workflow-wide write grant with per-job read and OIDC grants."""
     assert "permissions" not in LIBRARY_WORKFLOW
@@ -137,10 +146,14 @@ def test_library_grants_each_job_what_its_workflow_needs():
     assert jobs["bump"]["permissions"] == BUMP["permissions"]
     assert jobs["build-test-publish-wheel"]["permissions"] == {"contents": "read"}
     assert jobs["finalize"]["permissions"] == FINALIZE["permissions"]
+    declared = contract(LIBRARY_WORKFLOW)["secrets"]
     for name in ("bump", "build-test-publish-wheel", "finalize"):
-        assert jobs[name]["secrets"] == "inherit"
+        called = jobs[name]["uses"].removeprefix("$/.github/workflows/")
+        read = secrets_read(called)
+        assert jobs[name]["secrets"] == {s: f"${{{{ secrets.{s} }}}}" for s in read}
+        assert read <= set(declared)
         assert "app-id" not in jobs[name]["with"]
-    assert "OIDC_EXCHANGE_URL" in contract(LIBRARY_WORKFLOW)["secrets"]
+    assert "OIDC_EXCHANGE_URL" in declared
 
 
 @pytest.mark.parametrize(("environment", "validate", "dry"), MODES)

@@ -13,6 +13,12 @@
 # limitations under the License.
 name: "Code freeze"
 
+# A live freeze writes the release branch and the version bump PR through the
+# organization's CI-Events release writer, which holds the release credential. The
+# request job sends the inputs, the repository settings and an OIDC token. The
+# writer only acts for a caller its policy names: the caller's freeze workflow
+# on its protected source branch, pinning this workflow by commit SHA, in the
+# named environment. The calling job must grant id-token: write.
 on:
   workflow_call:
     inputs:
@@ -33,15 +39,20 @@ on:
       freeze-commit:
         type: string
         description: Commit SHA to use for cut-off
+      freeze-source-branch:
+        type: string
+        required: false
+        default: ""
+        description: Branch the freeze is dispatched from; the cutoff must be on it and the version bump PR targets it
       dry-run:
         type: boolean
         description: Dry-run code-freeze
         default: true
-      use-pat:
+      release-environment:
         required: false
-        description: "Use PAT for checkout"
-        type: boolean
-        default: false
+        type: string
+        default: ""
+        description: Protected environment a live freeze runs in; the release writer policy names it
       packaging:
         required: false
         description: "Packaging tool (supported: setuptools, hatch)"
@@ -63,176 +74,88 @@ on:
         type: string
         default: dev0
     secrets:
+      OIDC_EXCHANGE_URL:
+        description: Base URL of the organization's OIDC exchange service, which also routes release writer requests
+        required: true
       SLACK_WEBHOOK:
         required: true
       SLACK_WEBHOOK_ADMIN:
         required: true
-      PAT:
-        required: false
     outputs:
       release-branch:
         description: "Released version (same as its branch name)"
-        value: ${{ jobs.create-release-branch.outputs.version }}
-
-defaults:
-  run:
-    shell: bash -x -e -u -o pipefail {0}
+        value: ${{ jobs.request-freeze.outputs.release-branch }}
+      cutoff:
+        description: Commit SHA the release branch points to
+        value: ${{ jobs.request-freeze.outputs.cutoff }}
+      version:
+        description: Next version bumped on the source branch
+        value: ${{ jobs.request-freeze.outputs.version }}
+      pull-request-number:
+        description: Number of the version bump PR; empty for a dry run
+        value: ${{ jobs.request-freeze.outputs.pull-request-number }}
+      pull-request-url:
+        description: URL of the version bump PR; empty for a dry run
+        value: ${{ jobs.request-freeze.outputs.pull-request-url }}
+      pull-request-operation:
+        description: created or updated; empty for a dry run
+        value: ${{ jobs.request-freeze.outputs.pull-request-operation }}
 
 jobs:
-  create-release-branch:
+  request-freeze:
     runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.release-branch.outputs.version }}
-    env:
-      DRY_RUN: ${{ inputs.dry-run }}
-      SRC_DIR: ${{ inputs.has-src-dir && 'src/' || '' }}
-      PYPROJECT_NAME: ${{ inputs.python-package }}
-      RELEASE_BRANCH_PREFIX: ${{ inputs.release-branch-prefix }}
+    permissions:
+      contents: read
+      id-token: write
     environment:
-      name: ${{ inputs.use-pat && 'main' || 'public' }}
+      name: ${{ (inputs.release-environment != '' && inputs.dry-run && 'public') || inputs.release-environment || 'public' }}
       deployment: false
+    outputs:
+      release-branch: ${{ steps.writer.outputs.release-branch }}
+      cutoff: ${{ steps.writer.outputs.cutoff }}
+      version: ${{ steps.writer.outputs.version }}
+      pull-request-number: ${{ steps.writer.outputs.pull-request-number }}
+      pull-request-url: ${{ steps.writer.outputs.pull-request-url }}
+      pull-request-operation: ${{ steps.writer.outputs.pull-request-operation }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - name: Request the code freeze from the release writer
+        id: writer
+        uses: $/.github/actions/release-writer
         with:
-          path: ${{ github.run_id }}
-          fetch-depth: 0
-          token: ${{ inputs.use-pat && secrets.PAT || github.token }}
-          ref: ${{ inputs.freeze-commit }}
-
-      - name: Get release branch ref
-        id: release-branch
-        run: |
-          cd ${{ github.run_id }}
-
-          PACKAGE_INFO_FILE="$SRC_DIR${PYPROJECT_NAME//.//}/package_info.py"
-
-          sed -i "/^PRE_RELEASE/c\PRE_RELEASE = ''" $PACKAGE_INFO_FILE
-          sed -i "/^DEV/c\DEV = ''" $PACKAGE_INFO_FILE
-
-          pushd $SRC_DIR${PYPROJECT_NAME//.//}
-
-          VERSION=$(python -c "import package_info; print(f\"{package_info.MAJOR}.{package_info.MINOR}.{package_info.PATCH}\")")
-          RELEASE_BRANCH="${RELEASE_BRANCH_PREFIX}r${VERSION}"
-          echo "version=${RELEASE_BRANCH}" | tee -a "$GITHUB_OUTPUT"
-
-          git switch --force-create ${RELEASE_BRANCH}
-
-          if [[ "$DRY_RUN" != "true" ]]; then
-            git push -u origin ${RELEASE_BRANCH} --force
-          fi
-
-      - name: Create cherry-pick label
-        if: ${{ inputs.dry-run != true }}
-        env:
-          GH_TOKEN: ${{ inputs.use-pat && secrets.PAT || github.token }}
-          RELEASE_BRANCH: ${{ steps.release-branch.outputs.version }}
-        run: |
-          DESCRIPTION="Auto-cherrypick to release branch. Apply before merge; cherrypick happens after merge."
-          gh label create "${RELEASE_BRANCH}" \
-            --repo ${{ github.repository }} \
-            --description "${DESCRIPTION}" \
-            --color "0075ca" 2>&1 \
-          || gh label edit "${RELEASE_BRANCH}" \
-            --repo ${{ github.repository }} \
-            --description "${DESCRIPTION}" 2>&1
-
-  bump-next-version:
-    runs-on: ubuntu-latest
-    needs: [create-release-branch]
-    env:
-      SRC_DIR: ${{ inputs.has-src-dir && 'src/' || '' }}
-      PYPROJECT_NAME: ${{ inputs.python-package }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          path: ${{ github.run_id }}
-          fetch-depth: 0
-          fetch-tags: true
-          ref: main
-          token: ${{ inputs.use-pat && secrets.PAT || github.token }}
-
-      - name: Bump version
-        id: bump-version
-        env:
-          PACKAGING: ${{ inputs.packaging }}
-          NEXT_PRERELEASE: ${{ inputs.next-pre-release }}
-          NEXT_DEV: ${{ inputs.next-dev }}
-        run: |
-          cd ${{ github.run_id }}
-
-          pushd $SRC_DIR${PYPROJECT_NAME//.//}
-
-          MAJOR=$(python -c "import package_info; print(package_info.MAJOR)")
-          MINOR=$(python -c "import package_info; print(package_info.MINOR)")
-
-          if [[ "${{ inputs.release-type }}" == "major" ]]; then
-            NEXT_MAJOR=$(( MAJOR + 1))
-            NEXT_MINOR=0
-          else
-            NEXT_MAJOR=$MAJOR
-            NEXT_MINOR=$(( MINOR + 1))
-          fi
-
-          NEXT_PATCH=0
-
-          NEXT_VERSION="$NEXT_MAJOR.$NEXT_MINOR.$NEXT_PATCH$NEXT_PRERELEASE"
-          if [[ -n "$NEXT_DEV" ]]; then
-            NEXT_VERSION="$NEXT_VERSION.$NEXT_DEV"
-          fi
-
-          if [[ "$PACKAGING" == "setuptools" ]]; then
-            sed -i "/^MAJOR/c\MAJOR = $NEXT_MAJOR" package_info.py
-            sed -i "/^MINOR/c\MINOR = $NEXT_MINOR" package_info.py
-            sed -i "/^PATCH/c\PATCH = $NEXT_PATCH" package_info.py
-            sed -i "/^PRE_RELEASE/c\PRE_RELEASE = '$NEXT_PRERELEASE'" package_info.py
-            sed -i "/^DEV/c\DEV = '$NEXT_DEV'" package_info.py
-          elif [[ "$PACKAGING" == "hatch" ]]; then
-            sed -i "/^__version__/c\__version__ = '$NEXT_VERSION'" package_info.py
-          fi
-
-          echo "version=$NEXT_VERSION" | tee -a "$GITHUB_OUTPUT"
-
-      - name: Create Version Bump PR
-        uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8
-        id: create-pull-request
-        if: ${{ inputs.dry-run != true }}
-        with:
-          path: ${{ github.run_id }}
-          branch: ci/bump-${{ steps.bump-version.outputs.version }}
-          title: "Version bump to `${{ steps.bump-version.outputs.version }}`"
-          body: |
-            🚀 Version bump ${{ inputs.library-name }} to `${{ steps.bump-version.outputs.version }}`
-          commit-message: "[🤖]: Howdy folks, let's bump ${{ inputs.library-name }} to `${{ steps.bump-version.outputs.version }}` !"
-          signoff: true
-          assignees: okoenig
+          url: ${{ secrets.OIDC_EXCHANGE_URL }}
+          release-type: ${{ inputs.release-type }}
+          freeze-commit: ${{ inputs.freeze-commit }}
+          dry-run: ${{ inputs.dry-run }}
+          library-name: ${{ inputs.library-name }}
+          python-package: ${{ inputs.python-package }}
+          has-src-dir: ${{ inputs.has-src-dir }}
+          freeze-source-branch: ${{ inputs.freeze-source-branch }}
+          packaging: ${{ inputs.packaging }}
+          release-branch-prefix: ${{ inputs.release-branch-prefix }}
+          next-pre-release: ${{ inputs.next-pre-release }}
+          next-dev: ${{ inputs.next-dev }}
 
   notify:
     runs-on: ubuntu-latest
-    needs: [create-release-branch, bump-next-version]
+    needs: [request-freeze]
+    if: ${{ !cancelled() && needs.request-freeze.outputs.release-branch != '' }}
+    permissions:
+      contents: read
     environment:
       name: ${{ inputs.dry-run == true && 'public' || 'main' }}
       deployment: false
     env:
       SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
-      RELEASE_BRANCH: ${{ needs.create-release-branch.outputs.version }}
+      RELEASE_BRANCH: ${{ needs.request-freeze.outputs.release-branch }}
       SLACK_WEBHOOK_ADMIN: "<!subteam^${{ secrets.SLACK_WEBHOOK_ADMIN }}>"
     steps:
-      - name: Checkout
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          repository: NVIDIA-NeMo/FW-CI-templates
-          ref: v0.17.0
-          path: send-slack-alert
-
       - name: Send Slack alert
-        uses: ./send-slack-alert/.github/actions/send-slack-alert
+        uses: $/.github/actions/send-slack-alert
         with:
           message: >
             ${{ inputs.dry-run == true && 'This is a dry-run, nothing actually happened: ' || '' }}We have frozen release branch `${{ env.RELEASE_BRANCH }}` of `${{ inputs.library-name }}` 🚀✨🎉
 
-            PSA: For automated cherry picks, please assign the label `${{ env.RELEASE_BRANCH }}` to your PR _before_ merging to `main`. A bot will attempt a cherry pick into the release branch. If it fails due to a merge-conflict, you will need to take action. Our team ${{ env.SLACK_WEBHOOK_ADMIN }} will reach out to you.
+            PSA: To backport a PR into `${{ env.RELEASE_BRANCH }}`, comment `/cherrypick to=${{ env.RELEASE_BRANCH }}` on it, before or after it merges. Autobot opens the backport PR once the source PR is merged and reports progress in the `Autobot cherrypick (${{ env.RELEASE_BRANCH }})` check. If it fails, the check says why, and our team ${{ env.SLACK_WEBHOOK_ADMIN }} can help.
 
 
           webhook: ${{ env.SLACK_WEBHOOK }}

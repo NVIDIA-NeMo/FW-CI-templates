@@ -16,6 +16,10 @@ name: Copyright check
 on:
   workflow_call:
     inputs:
+      full-tree:
+        description: Apply the full-tree Python notice check using each pathname and the first ten lines.
+        type: boolean
+        default: false
       additional-find-args:
         required: false
         description: 'Command for other File types to search copyright'
@@ -32,54 +36,110 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check all Python files for license notices
+        if: inputs.full-tree
+        shell: python -I {0}
+        run: |
+          import os
+          import re
+          from itertools import islice
+
+          notice = re.compile(
+              rb"copyright.*NVIDIA CORPORATION|MIT.*licen.e|copyright.*Apache|Apache.*license",
+              re.IGNORECASE | re.DOTALL,
+          )
+
+          def python_files(directory):
+              """Yield regular Python files in native depth-first traversal order."""
+              with os.scandir(directory) as entries:
+                  for entry in entries:
+                      if entry.is_dir(follow_symlinks=False):
+                          if entry.path != "./.git":
+                              yield from python_files(entry.path)
+                      elif (
+                          entry.name.endswith(".py")
+                          and not entry.name.endswith("__init__.py")
+                          and entry.is_file(follow_symlinks=False)
+                      ):
+                          yield entry.path
+
+          def notice_records():
+              """A header ending in LF or tab terminates a record in the original shell pipeline."""
+              paths = []
+              record = bytearray()
+              for path in python_files("."):
+                  with open(path, "rb") as stream:
+                      header = b"".join(islice(stream, 10))
+                  paths.append(path)
+                  record.extend(os.fsencode(path) + b"\t" + header.replace(b"\n", b"\t"))
+                  if header.endswith((b"\n", b"\t")):
+                      yield paths, record
+                      paths, record = [], bytearray()
+              if paths:
+                  yield paths, record
+
+          missing = []
+          for paths, record in notice_records():
+              if not notice.search(record):
+                  missing.extend(paths)
+          if missing:
+              print("Error: Found files with missing copyright:")
+              for path in sorted(missing):
+                  print(f"path= {ascii(path)[1:-1]}")
+              raise SystemExit(1)
+          print("Ok: All (Python) files start with copyright notice")
+
+      - name: Validate PR mirror ref
+        if: inputs.full-tree == false && startsWith(github.ref, 'refs/heads/pull-request/')
+        run: '[[ "$GITHUB_REF_NAME" =~ ^pull-request/[0-9]+$ ]]'
 
       - name: Get PR info
         id: get-pr-info
-        if: startsWith(github.ref, 'refs/heads/pull-request/')
+        if: inputs.full-tree == false && startsWith(github.ref, 'refs/heads/pull-request/')
         uses: nv-gha-runners/get-pr-info@090577647b8ddc4e06e809e264f7881650ecdccf # main
 
-      - name: Determine base reference
-        id: get-sha
+      - name: Find changed Python files
+        id: changed-files
+        if: inputs.full-tree == false
+        env:
+          IS_PR: ${{ startsWith(github.ref, 'refs/heads/pull-request/') }}
+          BASE_REF: ${{ fromJSON(steps.get-pr-info.outputs.pr-info || '{}').base.ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          IS_PR=${{ startsWith(github.ref, 'refs/heads/pull-request/') }}
-          BASE_REF=${{ (startsWith(github.ref, 'refs/heads/pull-request/') && fromJSON(steps.get-pr-info.outputs.pr-info).base.ref) || 'HEAD~1' }}
-
           git config --global user.email "you@example.com"
           git config --global user.name "GitHub Action"
 
           if [[ "$IS_PR" == "true" ]]; then
-            git fetch origin "$BASE_REF"
-            git merge "origin/$BASE_REF"
-            BASE_SHA=$(git rev-parse "origin/$BASE_REF")
+            git check-ref-format "refs/heads/$BASE_REF"
+            git -c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential' fetch --no-tags origin "refs/heads/$BASE_REF"
+            BASE_SHA=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+            git merge "$BASE_SHA"
           else
-            BASE_SHA=$(git rev-parse "$BASE_REF")
+            BASE_SHA=$(git rev-parse --verify 'HEAD~1^{commit}')
           fi
 
-          echo "sha=$(git rev-parse HEAD)" | tee -a "$GITHUB_OUTPUT"
-          echo "base_sha=${BASE_SHA}" | tee -a "$GITHUB_OUTPUT"
-
-      - name: Get changed files
-        id: changed-files
-        uses: step-security/changed-files@2e07db73e5ccdb319b9a6c7766bd46d39d304bad # v47.0.5
-        with:
-          sha: ${{ steps.get-sha.outputs.sha }}
-          base_sha: ${{ steps.get-sha.outputs.base_sha }}
-          files: '**/*.py'
-          separator: ' '
+          files=$(mktemp "$RUNNER_TEMP/copyright-files.XXXXXXXX")
+          git diff --name-only -z --diff-filter=ACMR --ignore-submodules=all "$BASE_SHA" HEAD -- '*.py' > "$files"
+          if [[ -s "$files" ]]; then
+            printf 'file_list=%s\n' "$files" | tee -a "$GITHUB_OUTPUT"
+          fi
 
       - name: Checkout
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        if: steps.changed-files.outputs.any_changed == 'true'
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        if: steps.changed-files.outputs.file_list != ''
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           path: copyright-checker
+          persist-credentials: false
 
       - name: Check copyright headers
-        if: steps.changed-files.outputs.any_changed == 'true'
-        uses: ./copyright-checker/.github/actions/copyright-checker
+        if: steps.changed-files.outputs.file_list != ''
+        uses: $/.github/actions/copyright-checker
         with:
-          changed-files: ${{ steps.changed-files.outputs.all_changed_files }}
+          changed-files-list: ${{ steps.changed-files.outputs.file_list }}

@@ -32,15 +32,24 @@ on:
         description: Dry-run of code-freeze
         required: false
         default: true
+permissions:
+  contents: read
+
 jobs:
   code-freeze:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_code_freeze.yml@f0a118fc3af70f04aa34257d18032b9729a51b63 # v0.22.5
+    permissions:
+      contents: read
+      id-token: write
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_code_freeze.yml@047b0f983460f54757402f8b92af6d54c59cead1 # code freeze: CI-Events release writer
     with:
+      release-environment: release
       library-name: {{cookiecutter.project_slug}}
       python-package: {{cookiecutter.package_name}}
       release-type: {% raw %}${{ inputs.release-type }}{% endraw %}
+      freeze-source-branch: main
       freeze-commit: {% raw %}${{ inputs.freeze-commit }}{% endraw %}
       dry-run: {% raw %}${{ inputs.dry-run }}{% endraw %}
     secrets:
+      OIDC_EXCHANGE_URL: {% raw %}${{ secrets.OIDC_EXCHANGE_URL }}{% endraw %}
       SLACK_WEBHOOK: {% raw %}${{ secrets.SLACK_RELEASE_ENDPOINT }}{% endraw %}
       SLACK_WEBHOOK_ADMIN: {% raw %}${{ secrets.SLACK_WEBHOOK_ADMIN }}{% endraw %}

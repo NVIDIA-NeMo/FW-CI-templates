@@ -1,16 +1,107 @@
 name: Test Pre-flight
 on:
-  pull_request:
+  push:
+    branches:
+      - "pull-request/[0-9]+"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
+  review-suggestion-tests:
+    name: Shared review suggestion tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Install shared matcher
+        run: npm ci --prefix .github/scripts/review-matcher --ignore-scripts --no-audit --no-fund
+      - name: Test shared resolver and provider adapters
+        run: |
+          python3 -m unittest discover -s .github/scripts -p "test_codeowners_suggestions.py"
+          python3 -m unittest discover -s .github/scripts -p "test_review_suggestions.py"
+          python3 -m unittest discover -s .github/scripts -p "test_codeowners_to_gitlab.py"
+
+  guardwords-tests:
+    name: Guardwords tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - name: Install test dependency
+        run: python3 -I -m pip install --quiet --disable-pip-version-check --no-input "PyYAML==6.0.2"
+      - name: Run scanner tests
+        run: python3 -I -m unittest discover -s .github/scripts -p "test_guardwords.py"
+
+  code-freeze-tests:
+    name: Code freeze tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Install test dependency
+        run: python3 -m pip install PyYAML==6.0.3 Jinja2==3.1.6 pytest==9.1.1 requests==2.34.2
+      - name: Test workflow behavior and caller compatibility
+        run: python3 -m pytest -q tests
+
+  sso-download-tests:
+    name: SSO download tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Run tests
+        run: python3 -m unittest discover -s .github/actions/check-nvidia-sso -p "test_*.py"
+
   send-slack-alert-tests:
     name: Send Slack alert tests
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
       - name: Run tests
         run: python3 -m unittest discover -s .github/actions/send-slack-alert -p "test_*.py"
 
+  notify-ci-failure-tests:
+    name: CI failure notification tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Run tests
+        run: python3 -m unittest discover -s .github/actions/notify-ci-failure -p "test_*.py"
+
   pre-flight:
-    uses: ./.github/workflows/_cicd_preflight.yml
+    uses: $/.github/workflows/_cicd_preflight.yml
+    permissions:
+      contents: read
+      pull-requests: read

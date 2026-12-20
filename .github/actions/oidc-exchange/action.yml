@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+name: OIDC exchange token
+description: Exchange the job's OIDC token for a short-lived, repository-scoped GitHub App token from the organization's OIDC exchange service
+inputs:
+  url:
+    description: Base URL of the OIDC exchange service, from the OIDC_EXCHANGE_URL secret; the action appends /github/token
+    required: true
+  permissions:
+    description: 'JSON object of the App permissions to request, for example {"members":"read"}'
+    required: true
+outputs:
+  token:
+    description: Masked installation token for this repository; revoke it with oidc-exchange/revoke
+    value: ${{ steps.exchange.outputs.token }}
+  expires-at:
+    description: Token expiry reported by GitHub
+    value: ${{ steps.exchange.outputs.expires-at }}
+  request-id:
+    description: Exchange request ID that names the audit record
+    value: ${{ steps.exchange.outputs.request-id }}
+runs:
+  using: composite
+  steps:
+    - name: Exchange the OIDC token for an App token
+      id: exchange
+      shell: bash
+      env:
+        OIDC_EXCHANGE_URL: ${{ inputs.url }}
+        REQUESTED_PERMISSIONS: ${{ inputs.permissions }}
+      run: python3 -I "$GITHUB_ACTION_PATH/oidc_exchange.py" mint

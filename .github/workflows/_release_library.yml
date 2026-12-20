@@ -145,10 +145,6 @@ on:
         description: Do not build the package in isolation
         type: boolean
         default: false
-      app-id:
-        required: true
-        description: GitHub App ID for minting the bot token used by bump-next-version.
-        type: string
       root-dir:
         required: false
         description: Navigate into a sub-directory
@@ -242,9 +238,8 @@ on:
       release-branch-pattern:
         required: false
         description: |
-          Branch-protection pattern of the real release branches. The bump job mirrors
-          this rule onto `deploy-release/*` so the rehearsal PR is gated by the same
-          required checks as a real release. Requires the App to have `administration: write`.
+          Branch-protection pattern of the real release branches. The release writer
+          checks a version bump PR left for review against the rule for this pattern.
         type: string
         default: "[rv][0-9].[0-9].[0-9]"
       extra-no-build-isolation-packages:
@@ -264,7 +259,8 @@ on:
         required: false
       SLACK_WEBHOOK_ADMIN:
         required: false
-      BOT_KEY:
+      OIDC_EXCHANGE_URL:
+        description: Base URL of the organization's OIDC exchange service, which also routes release writer requests; validate-only rehearsals need none
         required: false
       AWS_ASSUME_ROLE_ARN:
         required: false
@@ -282,25 +278,31 @@ on:
         required: false
       S3_BUCKET_NAME:
         required: false
-
-permissions:
-  contents: write
-  pull-requests: write
+      GH_TOKEN:
+        required: false
+      SLACK_WEBHOOK:
+        required: false
 
 jobs:
   validate-inputs:
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
       - name: Validate release-ref is a commit SHA
+        env:
+          RELEASE_REF: ${{ inputs.release-ref }}
         run: |
-          if ! echo "${{ inputs.release-ref }}" | grep -qE '^[0-9a-f]{40}$'; then
-            echo "::error::release-ref must be a full 40-character commit SHA, not a branch name. Using a branch name causes a race condition where the version-bump job mutates the branch before the wheel is built, publishing the wrong version. Got: '${{ inputs.release-ref }}'"
+          if [[ ! "$RELEASE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::release-ref must be a full 40-character commit SHA so the bump and wheel build use the same source."
             exit 1
           fi
 
   bump:
     needs: validate-inputs
-    uses: ./.github/workflows/_release_bump.yml
+    uses: $/.github/workflows/_release_bump.yml
+    permissions:
+      contents: read
+      id-token: write
     with:
       release-ref: ${{ inputs.release-ref }}
       validate-only: ${{ inputs.validate-only }}
@@ -309,18 +311,20 @@ jobs:
       skip-version-bump: ${{ inputs.skip-version-bump }}
       restrict-to-admins: ${{ inputs.restrict-to-admins }}
       release-branch-pattern: ${{ inputs.release-branch-pattern }}
-      app-id: ${{ inputs.app-id }}
       library-name: ${{ inputs.library-name }}
       bump-targets: ${{ inputs.bump-targets }}
       python-package: ${{ inputs.python-package }}
       has-src-dir: ${{ inputs.has-src-dir }}
       packaging: ${{ inputs.packaging }}
       root-dir: ${{ inputs.root-dir }}
-    secrets: inherit
+    secrets:
+      OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
 
   build-test-publish-wheel:
     needs: bump
-    uses: ./.github/workflows/_build_test_publish_wheel.yml
+    uses: $/.github/workflows/_build_test_publish_wheel.yml
+    permissions:
+      contents: read
     if: |
       (
         success() || !failure()
@@ -346,11 +350,20 @@ jobs:
       container-options: ${{ inputs.container-options }}
       build-wheel-env: ${{ inputs.build-wheel-env }}
       extra-no-build-isolation-packages: ${{ inputs.extra-no-build-isolation-packages }}
-    secrets: inherit
+    secrets:
+      GH_TOKEN: ${{ secrets.GH_TOKEN }}
+      TWINE_USERNAME: ${{ secrets.TWINE_USERNAME }}
+      TWINE_PASSWORD: ${{ secrets.TWINE_PASSWORD }}
+      SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
+      SLACK_WEBHOOK_ADMIN: ${{ secrets.SLACK_WEBHOOK_ADMIN }}
 
   finalize:
     needs: [bump, build-test-publish-wheel]
-    uses: ./.github/workflows/_release_finalize.yml
+    uses: $/.github/workflows/_release_finalize.yml
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
     if: |
       (
         success() || !failure()
@@ -385,5 +398,14 @@ jobs:
       docs-no-extras: ${{ inputs.docs-no-extras }}
       notify-emails: ${{ inputs.notify-emails }}
       root-dir: ${{ inputs.root-dir }}
-      app-id: ${{ inputs.app-id }}
-    secrets: inherit
+    secrets:
+      OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
+      SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
+      AWS_ASSUME_ROLE_ARN: ${{ secrets.AWS_ASSUME_ROLE_ARN }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AKAMAI_HOST: ${{ secrets.AKAMAI_HOST }}
+      AKAMAI_CLIENT_TOKEN: ${{ secrets.AKAMAI_CLIENT_TOKEN }}
+      AKAMAI_CLIENT_SECRET: ${{ secrets.AKAMAI_CLIENT_SECRET }}
+      AKAMAI_ACCESS_TOKEN: ${{ secrets.AKAMAI_ACCESS_TOKEN }}
+      S3_BUCKET_NAME: ${{ secrets.S3_BUCKET_NAME }}

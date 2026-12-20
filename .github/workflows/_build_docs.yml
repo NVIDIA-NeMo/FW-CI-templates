@@ -45,6 +45,11 @@ on:
         required: false
         type: string
         default: ${{ github.sha }}
+      fetch-depth:
+        description: Number of commits to fetch. Use 0 for full history.
+        required: false
+        type: number
+        default: 0
       root-dir:
         description: Sub-directory containing pyproject.toml (for monorepo consumers).
         required: false
@@ -55,51 +60,72 @@ on:
         required: false
         type: boolean
         default: false
+      linkcheck-attempts:
+        description: Number of Sphinx linkcheck attempts, from 1 to 3.
+        required: false
+        type: number
+        default: 3
+
+permissions:
+  contents: read
 
 jobs:
   main:
     name: Build docs
     runs-on: ubuntu-latest
+    env:
+      DOCS_DIRECTORY: ${{ inputs.docs-directory }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           submodules: "recursive"
           ref: ${{ inputs.ref }}
-          fetch-depth: 0
+          fetch-depth: ${{ inputs.fetch-depth }}
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
 
       - name: Install dependencies
+        shell: bash
         working-directory: ${{ inputs.root-dir }}
         env:
+          SYNC_ALL: ${{ inputs.sync-all }}
           NO_EXTRAS: ${{ inputs.no-extras }}
+          REQUIREMENTS_FILE: ${{ inputs.requirements-file }}
         run: |
           uv venv
-          if [ "${{ inputs.sync-all }}" = "true" ]; then
-            # Validate: only allow repeated --no-extra <name> flags
-            if [ -n "$NO_EXTRAS" ]; then
-              if ! echo "$NO_EXTRAS" | grep -qP '^(--no-extra\s+[a-zA-Z0-9._-]+\s*)+$'; then
-                echo "::error::Invalid no-extras value: '$NO_EXTRAS'. Expected format: '--no-extra name1 --no-extra name2'"
+          if [[ "$SYNC_ALL" == true ]]; then
+            read -r -a no_extras <<< "${NO_EXTRAS//$'\n'/ }"
+            for ((i = 0; i < ${#no_extras[@]}; i++)); do
+              case "${no_extras[i]}" in
+                --no-extra) i=$((i + 1)); name=${no_extras[i]:-} ;;
+                --no-extra=*) name=${no_extras[i]#--no-extra=} ;;
+                *) name='' ;;
+              esac
+              if [[ ! "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
+                echo "::error::Invalid no-extras value. Expected '--no-extra name1 --no-extra name2'."
                 exit 1
               fi
-            fi
-            uv sync --all-extras --all-groups $NO_EXTRAS
-          elif [ -f "${{ inputs.requirements-file }}" ]; then
-            uv pip install -r "${{ inputs.requirements-file }}"
+            done
+            uv sync --all-extras --all-groups "${no_extras[@]}"
+          elif [[ -f "$REQUIREMENTS_FILE" ]]; then
+            uv pip install -r "$REQUIREMENTS_FILE"
           else
             uv sync --only-group docs
           fi
 
       - name: Sphinx build
         working-directory: ${{ inputs.root-dir }}
+        env:
+          FAIL_ON_WARNING: ${{ inputs.fail-on-warning }}
         run: |
           source .venv/bin/activate
-          cd ${{ inputs.docs-directory }}
+          cd -- "$DOCS_DIRECTORY"
 
-          if [ "${{ inputs.fail-on-warning }}" = "true" ]; then
+          if [ "$FAIL_ON_WARNING" = "true" ]; then
             echo "Building docs with --fail-on-warning"
             sphinx-build --fail-on-warning --builder html . _build/html
           else
@@ -117,16 +143,21 @@ jobs:
       - name: Sphinx linkcheck
         if: inputs.skip-linkcheck == false
         working-directory: ${{ inputs.root-dir }}
+        env:
+          MAX_ATTEMPTS: ${{ inputs.linkcheck-attempts }}
         run: |
           source .venv/bin/activate
-          cd ${{ inputs.docs-directory }}
-          MAX_RETRIES=3
+          cd -- "$DOCS_DIRECTORY"
+          if [[ ! "$MAX_ATTEMPTS" =~ ^[1-3]$ ]]; then
+            echo "::error::linkcheck-attempts must be an integer from 1 to 3."
+            exit 1
+          fi
           RETRY_DELAY=10
-          for attempt in $(seq 1 $MAX_RETRIES); do
+          for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
             sphinx-build --builder linkcheck . _build/linkcheck && break || true
-            if [ $attempt -lt $MAX_RETRIES ]; then
-              echo "Linkcheck attempt ${attempt}/${MAX_RETRIES} produced broken links, retrying in ${RETRY_DELAY}s..."
-              sleep $RETRY_DELAY
+            if ((attempt < MAX_ATTEMPTS)); then
+              echo "Linkcheck attempt ${attempt}/${MAX_ATTEMPTS} produced broken links, retrying in ${RETRY_DELAY}s..."
+              sleep "$RETRY_DELAY"
               RETRY_DELAY=$((RETRY_DELAY * 2))
             fi
           done
@@ -143,9 +174,9 @@ jobs:
         if: inputs.skip-linkcheck == false
         working-directory: ${{ inputs.root-dir }}
         run: |
-          FALSE_POSITIVES_JSON=${{ inputs.docs-directory }}/broken_links_false_positives.json
-          NEEDS_REVIEW_JSON=${{ inputs.docs-directory }}/broken_links_needing_review.json
-          LINKCHECK_JSON=${{ inputs.docs-directory }}/_build/linkcheck/output.json
+          FALSE_POSITIVES_JSON="$DOCS_DIRECTORY/broken_links_false_positives.json"
+          NEEDS_REVIEW_JSON="$DOCS_DIRECTORY/broken_links_needing_review.json"
+          LINKCHECK_JSON="$DOCS_DIRECTORY/_build/linkcheck/output.json"
 
           function check_environment {
             local err=0
@@ -164,9 +195,9 @@ jobs:
 
           function check_links {
             local err=0
-            broken=$(jq -s 'map(select(.status=="broken"))' "$LINKCHECK_JSON")
+            broken=$(jq -s 'map(select(.status=="broken"))' < "$LINKCHECK_JSON")
             count=$(echo "${broken}" | jq 'length')
-            for i in $(seq 0 $(($count - 1)))
+            for i in $(seq 0 "$((count - 1))")
             do
               entry=$(echo "${broken}" | jq ".[${i}]")
               link=$(echo "${entry}" | jq -r '.uri')
@@ -182,7 +213,7 @@ jobs:
               # "false" indicates that the URL did not match any of the URIs in the false positive file.
               if [[ "false" = "${false_positive_resp}" && "false" = "${needs_review_resp}" ]]; then
                 err=$((err + 1))
-                echo $entry
+                echo "$entry"
               fi
             done
 

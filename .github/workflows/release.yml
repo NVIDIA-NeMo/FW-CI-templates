@@ -3,9 +3,11 @@ on:
     branches:
       - main
 
+# The CI-Events release writer runs release-please-action v4.4.1 (release-type simple) as
+# svcnvidia-nemo-ci, the identity the environment PAT held, so the job keeps no write credential.
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+  id-token: write
 
 name: release-please
 
@@ -17,7 +19,8 @@ jobs:
       name: main
       deployment: false
     steps:
-      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4
+      - name: Run release-please through the release writer
+        id: release
+        uses: $/.github/actions/release-writer/release-please
         with:
-          token: ${{ secrets.PAT }}
-          release-type: simple
+          url: ${{ secrets.OIDC_EXCHANGE_URL }}

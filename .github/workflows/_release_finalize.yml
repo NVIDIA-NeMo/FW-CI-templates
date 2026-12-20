@@ -14,6 +14,14 @@
 
 name: "Release: finalize (GH release + docs + notify)"
 
+# A live release asks the organization's CI-Events release writer, which holds
+# the release credential, to tag the release commit and publish the GitHub
+# release with the notes this workflow renders. The writer only acts for a
+# caller its policy names: the caller's release workflow on its protected
+# branch, pinning this workflow by commit SHA, in the named environment.
+# Rehearsals render the release payload with the job token and send no request.
+# The calling job must grant id-token: write and pull-requests: read.
+
 defaults:
   run:
     shell: bash -x -e -u -o pipefail {0}
@@ -142,13 +150,16 @@ on:
         required: false
         type: string
         default: "./"
-      app-id:
+      release-environment:
         type: string
-        required: true
-        description: GitHub App ID for minting the bot token used by create-gh-release.
+        required: false
+        description: Protected environment a live release runs in; the release writer policy names it.
     secrets:
-      BOT_KEY:
-        required: true
+      OIDC_EXCHANGE_URL:
+        description: Base URL of the organization's OIDC exchange service, which also routes release writer requests; rehearsals need none
+        required: false
+      SLACK_WEBHOOK:
+        required: false
       SLACK_WEBHOOK_ADMIN:
         required: false
       AWS_ASSUME_ROLE_ARN:
@@ -168,14 +179,15 @@ on:
       S3_BUCKET_NAME:
         required: false
 
-permissions:
-  contents: write
-
 jobs:
   create-gh-release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
     environment:
-      name: ${{ (inputs.validate-only || inputs.dry-run) && 'public' || 'main' }}
+      name: ${{ (inputs.validate-only || inputs.dry-run) && 'public' || inputs.release-environment || 'main' }}
       deployment: false
     if: |
       inputs.create-gh-release == true
@@ -188,88 +200,95 @@ jobs:
       VERSION: ${{ inputs.release-version }}
       TAG_PREFIX: ${{ inputs.gh-release-tag-prefix || '' }}
     steps:
-      - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
-        id: app-token
-        with:
-          app-id: ${{ inputs.app-id }}
-          private-key: ${{ secrets.BOT_KEY }}
-
       - name: Checkout repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           path: ${{ github.run_id }}
           ref: ${{ inputs.release-ref }}
-          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: false
           fetch-depth: 0
           fetch-tags: true
 
       - name: Determine fromTag for changelog
         id: determine-from-tag
-        if: inputs.gh-release-use-changelog-builder == true
+        if: inputs.gh-release-use-changelog-builder && inputs.gh-release-from-tag == ''
         run: |
-          cd ${{ github.run_id }}
+          cd -- "$GITHUB_RUN_ID"
 
-          if [[ -n "${{ inputs.gh-release-from-tag }}" ]]; then
-            FROM_TAG="${{ inputs.gh-release-from-tag }}"
-            echo "Using provided fromTag: $FROM_TAG"
+          if [[ -n "$TAG_PREFIX" ]]; then
+            FROM_TAG=$(git tag -l --sort=-v:refname -- "${TAG_PREFIX}*" 2>/dev/null | head -n1 || echo "")
           else
-            if [[ -n "$TAG_PREFIX" ]]; then
-              FROM_TAG=$(git tag -l "${TAG_PREFIX}*" --sort=-v:refname 2>/dev/null | head -n1 || echo "")
-            else
-              FROM_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
-            fi
-            if [[ -z "$FROM_TAG" ]]; then
-              echo "No previous tags found, leaving fromTag empty"
-            else
-              echo "Auto-detected most recent tag: $FROM_TAG"
-            fi
+            FROM_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
           fi
 
-          echo "from-tag=$FROM_TAG" >> $GITHUB_OUTPUT
+          if [[ -z "$FROM_TAG" ]]; then
+            echo "No previous tags found, leaving fromTag empty"
+          else
+            echo "Auto-detected most recent tag: $FROM_TAG"
+          fi
+          printf 'from-tag=%s\n' "$FROM_TAG" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Prepare changelog file
+        id: changelog-file
+        if: inputs.gh-release-use-changelog-builder == true
+        run: |
+          CHANGELOG_FILE=$(mktemp "${RUNNER_TEMP}/release-changelog.XXXXXX")
+          echo "path=$CHANGELOG_FILE" >> "$GITHUB_OUTPUT"
 
       - name: Build Changelog
         id: build-changelog
         if: inputs.gh-release-use-changelog-builder == true
         uses: mikepenz/release-changelog-builder-action@6faf020194b7c8853f9e55c4fd92e40b02122a04 # v6.1.0
         env:
-          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           configuration: ${{ github.run_id }}/${{ inputs.gh-release-changelog-config }}
           owner: ${{ github.repository_owner }}
           repo: ${{ github.event.repository.name }}
           ignorePreReleases: "false"
           failOnError: "false"
-          fromTag: ${{ steps.determine-from-tag.outputs.from-tag }}
+          fromTag: ${{ inputs.gh-release-from-tag || steps.determine-from-tag.outputs.from-tag }}
           toTag: ${{ inputs.release-ref }}
           mode: ${{ inputs.gh-release-changelog-mode }}
           includeOnlyPaths: ${{ inputs.gh-release-changelog-included-paths }}
+          outputFile: ${{ steps.changelog-file.outputs.path }}
 
       - name: Create release
         id: version-number
         env:
           SHA: ${{ inputs.release-ref }}
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          IS_INERT: ${{ inputs.validate-only || inputs.dry-run }}
-          BUILT_CHANGELOG: ${{ steps.build-changelog.outputs.changelog }}
+          ROOT_DIR: ${{ inputs.root-dir }}
+          HAS_BUILT_CHANGELOG: ${{ steps.build-changelog.outputs.changelog != '' }}
+          BUILT_CHANGELOG_FILE: ${{ steps.changelog-file.outputs.path }}
         run: |
-          cd ${{ github.run_id }}
-          cd ${{ inputs.root-dir }}
+          cd -- "$GITHUB_RUN_ID"
+          cd -- "$ROOT_DIR"
 
           IS_RELEASE_CANDIDATE=$([[ "$VERSION" == *rc* ]] && echo "true" || echo "false")
           IS_ALPHA=$([[ "$VERSION" == *a* ]] && echo "true" || echo "false")
           IS_PRERELEASE=$([[ "$IS_RELEASE_CANDIDATE" == "true" || "$IS_ALPHA" == "true" ]] && echo "true" || echo "false")
           NAME="NVIDIA $PROJECT_NAME ${VERSION}"
 
-          if [[ -n "$BUILT_CHANGELOG" ]]; then
-            CHANGELOG="$BUILT_CHANGELOG"
+          # Keep large release notes out of both the environment and process arguments.
+          CHANGELOG_FILE="$BUILT_CHANGELOG_FILE"
+          if [[ -z "$CHANGELOG_FILE" ]]; then
+            CHANGELOG_FILE=$(mktemp)
+          fi
+          trap 'rm -f -- "$CHANGELOG_FILE"' EXIT
+          if [[ "$HAS_BUILT_CHANGELOG" == "true" ]]; then
+            if [[ ! -s "$CHANGELOG_FILE" ]]; then
+              echo "::error::The nonempty built changelog was not written to its file."
+              exit 1
+            fi
           elif [[ "$IS_RELEASE_CANDIDATE" == "true" ]]; then
             DATE=$(date +"%Y-%m-%d")
-            CHANGELOG="Prerelease: $NAME ($DATE)"
+            printf '%s' "Prerelease: $NAME ($DATE)" > "$CHANGELOG_FILE"
           elif [[ -f CHANGELOG.md ]]; then
-            CHANGELOG=$(awk '/^## '"$NAME"'/{flag=1; next} /^## /{flag=0} flag' CHANGELOG.md)
-            CHANGELOG=$(echo "$CHANGELOG" | sed '/./,$!d' | sed ':a;N;$!ba;s/\n$//')
+            CHANGELOG=$(RELEASE_HEADING="## $NAME" awk 'index($0, ENVIRON["RELEASE_HEADING"]) == 1 {flag=1; next} /^## /{flag=0} flag' CHANGELOG.md)
+            CHANGELOG=$(printf '%s\n' "$CHANGELOG" | sed '/./,$!d' | sed ':a;N;$!ba;s/\n$//')
+            printf '%s' "$CHANGELOG" > "$CHANGELOG_FILE"
           else
-            CHANGELOG="Release: $NAME"
+            printf '%s' "Release: $NAME" > "$CHANGELOG_FILE"
           fi
 
           echo "is-release-candidate=$IS_RELEASE_CANDIDATE" | tee -a "$GITHUB_OUTPUT"
@@ -278,7 +297,7 @@ jobs:
                       --arg TAG_NAME "${TAG_PREFIX}v${VERSION}" \
                       --arg CI_COMMIT_BRANCH "$SHA" \
                       --arg NAME "$NAME" \
-                      --arg BODY "$CHANGELOG" \
+                      --rawfile BODY "$CHANGELOG_FILE" \
                       --argjson PRERELEASE "$IS_PRERELEASE" \
                       '{
                         "tag_name": $TAG_NAME,
@@ -289,26 +308,24 @@ jobs:
                         "prerelease": $PRERELEASE,
                       }'
                   )
-          echo -E "$PAYLOAD" > payload.txt
+          printf '%s\n' "$PAYLOAD" > payload.txt
 
-          CMD=$(echo -E 'curl -L \
-            -X POST \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer '"$GH_TOKEN"'" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            https://api.github.com/repos/'"$REPOSITORY"'/releases \
-            -d @payload.txt
-          ')
-
-          if [[ "$IS_INERT" == "true" ]]; then
-            echo -E "$CMD"
-          else
-            eval "$CMD"
-          fi
+      - name: Request the GitHub release
+        if: ${{ !inputs.validate-only && !inputs.dry-run }}
+        uses: $/.github/actions/release-writer/publish-release
+        with:
+          url: ${{ secrets.OIDC_EXCHANGE_URL }}
+          release-ref: ${{ inputs.release-ref }}
+          release-version: ${{ inputs.release-version }}
+          library-name: ${{ inputs.library-name }}
+          tag-prefix: ${{ inputs.gh-release-tag-prefix }}
+          payload-file: ${{ github.run_id }}/${{ inputs.root-dir }}/payload.txt
 
   build-docs:
     needs: [create-gh-release]
-    uses: ./.github/workflows/_build_docs.yml
+    uses: $/.github/workflows/_build_docs.yml
+    permissions:
+      contents: read
     if: |
       (
         success() || !failure()
@@ -328,6 +345,8 @@ jobs:
   publish-docs:
     needs: [create-gh-release, build-docs]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     environment:
       name: ${{ (inputs.validate-only || inputs.dry-run) && 'public' || 'main' }}
       deployment: false
@@ -342,22 +361,15 @@ jobs:
       LIBRARY_NAME: ${{ inputs.library-name }}
       S3_TARGET_PATH: ${{ inputs.docs-target-path }}
     steps:
-      - name: Checkout FW-CI-templates
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          repository: NVIDIA-NeMo/FW-CI-templates
-          ref: v0.94.1
-          path: FW-CI-templates
-
       - name: Generate request name
         id: request-name
         shell: bash
         run: |
-          REQUEST_NAME="${S3_TARGET_PATH//\//-}-publish-docs-${{ github.run_id }}"
-          echo "value=${REQUEST_NAME}" >> $GITHUB_OUTPUT
+          delimiter=$(uuidgen)
+          printf 'value<<%s\n%s-publish-docs-%s\n%s\n' "$delimiter" "${S3_TARGET_PATH//\//-}" "$GITHUB_RUN_ID" "$delimiter" >> "$GITHUB_OUTPUT"
 
       - name: Publish documentation
-        uses: ./FW-CI-templates/.github/actions/publish-docs
+        uses: $/.github/actions/publish-docs
         with:
           dry-run: ${{ inputs.dry-run || inputs.validate-only }}
           artifacts-name: docs-html
@@ -383,6 +395,8 @@ jobs:
   notify:
     needs: [create-gh-release]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     if: |
       (
         success() || !failure()
@@ -417,16 +431,17 @@ jobs:
         run: |
           PREFIX=""
           [[ "$IS_DRY_RUN" == "true" ]] && PREFIX="This is a dry-run, nothing actually happened: "
+          delimiter=$(uuidgen)
 
           {
-            echo "message<<EOF"
+            echo "message<<$delimiter"
             echo "${PREFIX}We have released \`${VERSION}\` of \`NVIDIA ${PROJECT_NAME}\` 🚀✨🎉"
             echo
             echo "• <${GH_URL}|GitHub release>"
             if [[ -n "$PYPI_NAME" ]]; then
               echo "• <https://pypi.org/project/${PYPI_NAME}/${VERSION}/|PyPi release>"
             fi
-            echo "EOF"
+            echo "$delimiter"
           } >> "$GITHUB_OUTPUT"
 
       - name: Render assembled Slack message to step summary (validate-only)
@@ -442,17 +457,9 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Checkout
-        if: env.IS_VALIDATE_ONLY == 'false' && steps.webhook.outputs.configured == 'true'
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          repository: NVIDIA-NeMo/FW-CI-templates
-          ref: v0.17.0
-          path: send-slack-alert
-
       - name: Send Slack alert
         if: env.IS_VALIDATE_ONLY == 'false' && steps.webhook.outputs.configured == 'true'
-        uses: ./send-slack-alert/.github/actions/send-slack-alert
+        uses: $/.github/actions/send-slack-alert
         with:
           message: ${{ steps.msg.outputs.message }}
           webhook: ${{ secrets.SLACK_WEBHOOK }}

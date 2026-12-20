@@ -13,13 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import subprocess
+import tempfile
 import unittest
 
 from codeowners_suggestions import (
+    changed_files,
     find_redundant_rules,
     parse_codeowners,
     pattern_covers,
+    read_file_at_ref,
     resolve_last_match_per_file,
+    suggested_owners,
     to_glob,
 )
 
@@ -144,6 +150,100 @@ class FindRedundantRulesTests(unittest.TestCase):
         enforced_rules = [{"pattern": "/docker/", "owners": ["@nvidia-nemo/automation"]}]
         suggest_rules = [{"pattern": "/nemo_gym/sandbox/", "owners": ["@nvidia-nemo/gym_core"]}]
         self.assertEqual(find_redundant_rules(enforced_rules, suggest_rules), [])
+
+
+class ReadFileAtRefTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        previous_cwd = os.getcwd()
+        self.addCleanup(os.chdir, previous_cwd)
+        os.chdir(tmp.name)
+        self.git("init", "-q", "-b", "main")
+        os.makedirs(".github")
+
+    def git(self, *args):
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", *args],
+            check=True,
+            capture_output=True,
+        )
+
+    def commit_codeowners(self, text):
+        with open(".github/CODEOWNERS", "w", encoding="utf-8") as f:
+            f.write(text)
+        self.git("add", ".github/CODEOWNERS")
+        self.git("commit", "-q", "-m", "update")
+
+    def test_mirror_rules_match_the_reviewed_commit(self):
+        """A vetted head can remove a suggestion while main and the working tree keep it."""
+        self.commit_codeowners("# suggest: /.github/ @example/ci-reviewers\n")
+        base = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        self.git("checkout", "-q", "-b", "pull-request/2")
+        os.makedirs(".github/workflows")
+        with open(".github/workflows/ci.yml", "w", encoding="utf-8") as workflow:
+            workflow.write("name: example\n")
+        self.git("add", ".github/workflows/ci.yml")
+        self.commit_codeowners("# no advisory rules\n")
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        self.git("checkout", "-q", "main")
+        changed = changed_files(base, head)
+        self.assertIn(".github/workflows/ci.yml", changed)
+        self.assertEqual(suggested_owners(read_file_at_ref(head, ".github/CODEOWNERS"), changed), [])
+        self.assertEqual(suggested_owners(read_file_at_ref(base, ".github/CODEOWNERS"), changed), ["@example/ci-reviewers"])
+
+    def test_reads_committed_content_not_working_tree(self):
+        self.commit_codeowners("# suggest: /a/ @base-owner\n")
+        with open(".github/CODEOWNERS", "w", encoding="utf-8") as f:
+            f.write("# suggest: /a/ @pr-owner\n")
+
+        self.assertEqual(read_file_at_ref("main", ".github/CODEOWNERS"), "# suggest: /a/ @base-owner\n")
+
+    def test_reads_the_named_ref_when_head_is_elsewhere(self):
+        self.commit_codeowners("# suggest: /a/ @base-owner\n")
+        self.git("checkout", "-q", "-b", "feature")
+        self.commit_codeowners("# suggest: /a/ @pr-owner\n")
+
+        self.assertEqual(read_file_at_ref("main", ".github/CODEOWNERS"), "# suggest: /a/ @base-owner\n")
+
+    def test_missing_file_returns_none(self):
+        with open("README.md", "w", encoding="utf-8") as f:
+            f.write("x")
+        self.git("add", "README.md")
+        self.git("commit", "-q", "-m", "init")
+
+        self.assertIsNone(read_file_at_ref("main", ".github/CODEOWNERS"))
+
+    def test_missing_ref_returns_none(self):
+        self.commit_codeowners("# suggest: /a/ @base-owner\n")
+
+        self.assertIsNone(read_file_at_ref("refs/remotes/origin/nope", ".github/CODEOWNERS"))
+
+    def test_changed_files_excludes_changes_added_only_on_base(self):
+        """A moving base branch must not introduce unrelated reviewer requests."""
+        self.commit_codeowners("# suggest: * @reviewer\n")
+        self.git("checkout", "-q", "-b", "feature")
+        with open("feature space.py", "w", encoding="utf-8") as source:
+            source.write("feature = True\n")
+        self.git("add", "feature space.py")
+        self.git("commit", "-q", "-m", "feature")
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        self.git("checkout", "-q", "main")
+        with open("base_only.py", "w", encoding="utf-8") as source:
+            source.write("base = True\n")
+        self.git("add", "base_only.py")
+        self.git("commit", "-q", "-m", "base change")
+        base = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        self.assertEqual(changed_files(base, head), ["feature space.py"])
+
+    def test_changed_files_excludes_deletions_like_github_action(self):
+        """Preserve the existing all_changed_files deletion behavior."""
+        self.commit_codeowners("# suggest: * @reviewer\n")
+        base = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        self.git("rm", ".github/CODEOWNERS")
+        self.git("commit", "-q", "-m", "delete")
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        self.assertEqual(changed_files(base, head), [])
 
 
 if __name__ == "__main__":

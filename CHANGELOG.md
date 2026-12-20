@@ -1,5 +1,102 @@
 # Changelog
 
+## [1.16.3](https://github.com/NVIDIA-NeMo/FW-CI-templates/compare/v1.16.2...v1.16.3) (2026-11-16)
+
+
+### Bug Fixes
+
+* AUT-2973 trust nemo automation bot for internal CI runners ([#624](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/624)) ([81939a8](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/81939a8a2aaf83f7366e8e407e75cbf82b9819dd))
+
+## [1.16.2](https://github.com/NVIDIA-NeMo/FW-CI-templates/compare/v1.16.1...v1.16.2) (2026-11-12)
+
+
+### Bug Fixes
+
+* preserve release notes across file transport failures ([#620](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/620)) ([1ea8987](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/1ea89871720f31b9cacfd40655ad5151edd8be6f))
+
+## [1.16.1](https://github.com/NVIDIA-NeMo/FW-CI-templates/compare/v1.16.0...v1.16.1) (2026-11-06)
+
+
+### Bug Fixes
+
+* diff suggested-reviewer changed files against the PR merge-base ([#616](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/616)) ([5568008](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/556800827f7d58d3ecf5a2a6d76477947fe0f15e))
+
+## [1.16.0](https://github.com/NVIDIA-NeMo/FW-CI-templates/compare/v1.15.1...v1.16.0) (2026-11-06)
+
+
+### Features
+
+* add Autobot review configuration ([#613](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/613)) ([1a6de61](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/1a6de61788b18256d5dbb6a62ecc5e450ae51983))
+* add shared grouped Python Renovate presets ([#604](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/604)) ([c28ec96](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/c28ec9648579c60ee7f77b397d911feb22c39f37))
+
+
+### Bug Fixes
+
+* **suggest-reviewers:** read CODEOWNERS from the default branch ([#615](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/615)) ([848a6f2](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/848a6f2ec3ee5cef76a373136cde098e6293a467))
+
+## [1.15.1](https://github.com/NVIDIA-NeMo/FW-CI-templates/compare/v1.15.0...v1.15.1) (2026-10-14)
+
+
+### Bug Fixes
+
+* keep the guardwords catalog clone out of the committing index ([#605](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/605)) ([44fb48a](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/44fb48a001ae2aa3eb63801406b18f0d142c6f01))
+
+## [1.15.0](https://github.com/NVIDIA-NeMo/FW-CI-templates/compare/v1.14.0...v1.15.0) (2026-10-12)
+
+
+### Features
+
+* scan PR descriptions in the guardwords workflow ([#602](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/602)) ([3453d89](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/3453d898b59a43d4dadbfb168dff81fc7ce88074))
+
+## [1.14.0](https://github.com/NVIDIA-NeMo/FW-CI-templates/compare/v1.13.0...v1.14.0) (2026-10-09)
+
+
+### Features
+
+* add reusable guardwords check workflow ([#599](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/599)) ([a5aaf7d](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/a5aaf7d8b074d6b04d06f75566a57eda2fd7e173))
+
+## [1.13.0](https://github.com/NVIDIA-NeMo/FW-CI-templates/compare/v1.12.2...v1.13.0) (2026-10-08)
+
+
+### Features
+
+* add shared CI failure Slack summary action ([#593](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/593)) ([631c404](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/631c404d00a9e60afc591cd071d35d2e18f82fc6))
+* **code-freeze:** add github app authentication ([#592](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/592)) ([61445a1](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/61445a177938967f70c94094b98402e979452151))
+* ping PR author and merger on cherry-pick failure alert ([#597](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/597)) ([ae97cb2](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/ae97cb2b59c62c194d71a7c95111acc85715808b))
+
+## [1.12.2](https://github.com/NVIDIA-NeMo/FW-CI-templates/compare/v1.12.1...v1.12.2) (2026-10-02)
+
+
+### Bug Fixes
+
+* open the cherry-pick PR as PAT, not the App token ([#589](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/589)) ([773c653](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/773c65328c4ade3106483cafed7fbbf78e9816ae))
+
+## [1.12.1](https://github.com/NVIDIA-NeMo/FW-CI-templates/compare/v1.12.0...v1.12.1) (2026-10-01)
+
+
+### Bug Fixes
+
+* use PAT, not the App token, for the /ok to test comment ([#587](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/587)) ([5d6b32f](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/5d6b32f25afe29f62549ec8238b88c24ee8ff6aa))
+
+## [1.12.0](https://github.com/NVIDIA-NeMo/FW-CI-templates/compare/v1.11.0...v1.12.0) (2026-09-30)
+
+
+### Features
+
+* support single-target cherry-pick direction and CI label carryover ([#584](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/584)) ([486cfe7](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/486cfe7f4ce409ec3b6c06f46beead444fb20c3b))
+
+## [1.11.0](https://github.com/NVIDIA-NeMo/FW-CI-templates/compare/v1.10.1...v1.11.0) (2026-09-23)
+
+
+### Features
+
+* add build wheel environment input ([#566](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/566)) ([4ba12f7](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/4ba12f712f03d20c9fe60ddb959117ceec7fdd74))
+
+
+### Bug Fixes
+
+* refresh SSO release assets before retrying downloads ([#582](https://github.com/NVIDIA-NeMo/FW-CI-templates/issues/582)) ([dd2a544](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/dd2a5444b3d2870911e73430714626eed2316351))
+
 ## [1.10.1](https://github.com/NVIDIA-NeMo/FW-CI-templates/compare/v1.10.0...v1.10.1) (2026-09-16)
 
 

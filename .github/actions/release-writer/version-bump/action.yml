@@ -1,0 +1,89 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+name: Release writer version bump
+description: Ask the organization's CI-Events release writer to bump the version after a release and report the bump PR
+inputs:
+  url:
+    description: Base URL of the OIDC exchange service, from the OIDC_EXCHANGE_URL secret; the action appends /github/release
+    required: true
+  release-ref:
+    description: Full commit SHA being released; the bump commit builds on it
+    required: true
+  version-bump-branch:
+    description: Branch the bump PR targets; a PR-derived ref falls back to the default branch
+    required: true
+  dry-run:
+    description: Plan the bump without creating the commit, branch or PR (true or false)
+    required: false
+    default: "true"
+  library-name:
+    description: Library name used in the bump commit and PR
+    required: true
+  packaging:
+    description: "Packaging tool (supported: setuptools, uv)"
+    required: false
+    default: setuptools
+  bump-targets:
+    description: JSON array of {"python-package", "src-dir"} objects; empty uses python-package and has-src-dir
+    required: false
+    default: ""
+  python-package:
+    description: Single bump target's Python package; ignored when bump-targets is set
+    required: false
+    default: ""
+  has-src-dir:
+    description: Whether the single bump target lives under src/ (true or false); ignored when bump-targets is set
+    required: false
+    default: "false"
+  root-dir:
+    description: Sub-directory containing the package source(s)
+    required: false
+    default: "./"
+  release-branch-pattern:
+    description: Branch-protection pattern of the release branches
+    required: false
+    default: "[rv][0-9].[0-9].[0-9]"
+outputs:
+  release-version:
+    description: Version being released, the first target's version before the bump
+    value: ${{ steps.bump.outputs.release-version }}
+  next-version:
+    description: First target's version after the bump
+    value: ${{ steps.bump.outputs.next-version }}
+  bump-branch:
+    description: Branch the bump targets
+    value: ${{ steps.bump.outputs.bump-branch }}
+  commit:
+    description: SHA of the bump commit; empty for a dry run
+    value: ${{ steps.bump.outputs.commit }}
+  pull-request-number:
+    description: Number of the version bump PR; empty for a dry run
+    value: ${{ steps.bump.outputs.pull-request-number }}
+  pull-request-url:
+    description: URL of the version bump PR; empty for a dry run
+    value: ${{ steps.bump.outputs.pull-request-url }}
+  landed:
+    description: fast_forward, merge, or up_to_date when the branch already held the bump commit; empty when the PR awaits review or for a dry run
+    value: ${{ steps.bump.outputs.landed }}
+  landed-commit:
+    description: Branch tip after landing; empty when not landed
+    value: ${{ steps.bump.outputs.landed-commit }}
+runs:
+  using: composite
+  steps:
+    - name: Request the version bump
+      id: bump
+      shell: bash
+      env:
+        OIDC_EXCHANGE_URL: ${{ inputs.url }}
+        RELEASE_REF: ${{ inputs.release-ref }}
+        VERSION_BUMP_BRANCH: ${{ inputs.version-bump-branch }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        LIBRARY_NAME: ${{ inputs.library-name }}
+        PACKAGING: ${{ inputs.packaging }}
+        BUMP_TARGETS: ${{ inputs.bump-targets }}
+        PYTHON_PACKAGE: ${{ inputs.python-package }}
+        HAS_SRC_DIR: ${{ inputs.has-src-dir }}
+        ROOT_DIR: ${{ inputs.root-dir }}
+        RELEASE_BRANCH_PATTERN: ${{ inputs.release-branch-pattern }}
+      run: python3 -I "$GITHUB_ACTION_PATH/../release_writer.py" version-bump

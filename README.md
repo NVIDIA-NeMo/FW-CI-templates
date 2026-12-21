@@ -283,6 +283,14 @@ python3 -m pytest -q tests/test_release_writer_push_files.py \
   tests/test_release_writer_publish_discussions.py
 ```
 
+## Fern docs
+
+Use [Fern docs](.github/actions/fern-docs/README.md) where a job ran the Fern CLI with
+`FERN_TOKEN`. It sends the staged docs tree to the organization's CI-Events Fern docs service,
+which holds the Fern token and runs the command the repository's grant names, and it writes the
+CLI log to the same file the job parsed before. The job needs `id-token: write` and passes the
+`OIDC_EXCHANGE_URL` secret.
+
 ## OIDC exchange tokens
 
 Use [OIDC exchange token](.github/actions/oidc-exchange/README.md) to get a short-lived GitHub App

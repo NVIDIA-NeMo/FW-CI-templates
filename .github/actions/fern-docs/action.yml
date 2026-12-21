@@ -1,0 +1,55 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+name: Fern docs
+description: Send a staged Fern docs tree to the organization's CI-Events Fern docs service, which runs the Fern command the repository's grant names, and report its log and exit code
+inputs:
+  url:
+    description: Base URL of the OIDC exchange service, from the OIDC_EXCHANGE_URL secret; the action appends /fern/docs
+    required: true
+  command:
+    description: Fern operation the repository's grant names (preview, publish or library)
+    required: true
+  directory:
+    description: Root of the staged docs tree, in the repository's layout; a library result is unpacked back into it
+    required: true
+  pr-number:
+    description: Pull request number the grant renders into the command; empty sends none
+    required: false
+    default: ""
+  sha:
+    description: Full commit SHA the grant renders into the command; empty sends none
+    required: false
+    default: ""
+  log-file:
+    description: File the Fern CLI log is written to
+    required: false
+    default: ${{ runner.temp }}/fern-output.log
+  echo-log:
+    description: Also print the Fern CLI log to the job log (true or false)
+    required: false
+    default: "true"
+outputs:
+  url:
+    description: URL the service reported for the published docs; empty when it reported none
+    value: ${{ steps.fern.outputs.url }}
+  log-file:
+    description: File that holds the Fern CLI log
+    value: ${{ steps.fern.outputs.log-file }}
+  exit-code:
+    description: Exit code of the Fern CLI run, which is also the step's exit code
+    value: ${{ steps.fern.outputs.exit-code }}
+runs:
+  using: composite
+  steps:
+    - name: Run the Fern command through the Fern docs service
+      id: fern
+      shell: bash
+      env:
+        OIDC_EXCHANGE_URL: ${{ inputs.url }}
+        COMMAND: ${{ inputs.command }}
+        DIRECTORY: ${{ inputs.directory }}
+        PR_NUMBER: ${{ inputs.pr-number }}
+        SHA: ${{ inputs.sha }}
+        LOG_FILE: ${{ inputs.log-file }}
+        ECHO_LOG: ${{ inputs.echo-log }}
+      run: python3 -I "$GITHUB_ACTION_PATH/fern_docs.py"

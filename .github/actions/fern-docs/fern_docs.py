@@ -207,6 +207,12 @@ def is_inside(root: str, path: str) -> bool:
     return os.path.commonpath([root, path]) == root
 
 
+def is_skipped(root: str, path: str) -> bool:
+    """Report whether a resolved path inside the root has a ``.git`` or ``node_modules`` part."""
+    parts = PurePosixPath(os.path.relpath(path, root)).parts
+    return not SKIPPED_NAMES.isdisjoint(parts)
+
+
 def chunk_count(size: int, chunk_bytes: int) -> int:
     """Return how many chunks of ``chunk_bytes`` hold ``size`` bytes."""
     return -(-size // chunk_bytes)
@@ -331,8 +337,8 @@ def tree_files(
         ``(archive path, resolved file)`` for every regular file, in name order.
 
     Raises:
-        ActionError: A link resolves outside the root, back to a directory that holds it,
-            or to nothing.
+        ActionError: A link resolves outside the root, into a ``.git`` or ``node_modules``
+            directory, back to a directory that holds it, or to nothing.
     """
     found: list[tuple[str, str]] = []
     for name in sorted(os.listdir(directory)):
@@ -343,6 +349,8 @@ def tree_files(
         real = os.path.realpath(path)
         if not is_inside(real_root, real):
             raise ActionError(f"{relative} links outside directory.")
+        if is_skipped(real_root, real):
+            raise ActionError(f"{relative} links into .git or node_modules.")
         if os.path.isdir(real):
             if real in ancestors:
                 raise ActionError(f"{relative} links to a directory that holds it.")
@@ -838,7 +846,7 @@ def member_target(real_root: str, member: tarfile.TarInfo) -> str | None:
     Raises:
         ActionError: The member is no regular file or directory, its path is absolute,
             climbs with ``..``, enters ``.git`` or ``node_modules``, or resolves outside
-            the root.
+            the root or into a ``.git`` or ``node_modules`` directory.
     """
     name = member.name
     if not member.isfile() and not member.isdir():
@@ -855,6 +863,10 @@ def member_target(real_root: str, member: tarfile.TarInfo) -> str | None:
     target = os.path.realpath(os.path.join(real_root, *path.parts))
     if not is_inside(real_root, target):
         raise ActionError(f"The library result path {name} resolves outside directory.")
+    if is_skipped(real_root, target):
+        raise ActionError(
+            f"The library result path {name} resolves into .git or node_modules."
+        )
     return target
 
 

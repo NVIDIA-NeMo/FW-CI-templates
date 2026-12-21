@@ -56,8 +56,9 @@ jobs:
 
 - Packs the regular files under `directory` into a gzip tar and skips every `.git` and
   `node_modules`. A link that resolves inside `directory` is sent as the file or directory it
-  names. A link that leaves `directory`, resolves to nothing or loops back to a directory that
-  holds it fails the step before any request.
+  names. A link that leaves `directory`, resolves into a `.git` or `node_modules` directory,
+  resolves to nothing or loops back to a directory that holds it fails the step before any
+  request.
 - Requests an OIDC token for the fixed audience `nvidia-nemo-fern-docs` for every request, and
   sends it as a bearer token. Without `id-token: write` the step fails and names the missing
   permission.
@@ -75,8 +76,8 @@ jobs:
   `::stop-commands::` markers, so log lines cannot set outputs or masks.
 - For `library`, downloads the result chunks, checks their size and sha256, and writes the files
   back into `directory`. It refuses links, devices, absolute or `..` paths, `.git` and
-  `node_modules` paths and paths that resolve outside `directory`, and checks every file before
-  it writes any.
+  `node_modules` paths and paths that resolve outside `directory` or into a `.git` or
+  `node_modules` directory, and checks every file before it writes any.
 - Sets the outputs, then exits with the CLI's exit code. A failed job without a non-zero exit
   code exits 1.
 - Never follows redirects and never prints the URL, the host or a token.

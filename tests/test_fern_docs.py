@@ -64,6 +64,8 @@ def tree(tmp_path):
     (root / ".git/config").write_text("[core]\n")
     (root / "fern/node_modules/pkg").mkdir(parents=True)
     (root / "fern/node_modules/pkg/index.js").write_text("module.exports = 1;\n")
+    (root / "node_modules/.bin").mkdir(parents=True)
+    (root / "node_modules/.bin/fern").write_text("#!/bin/sh\n")
     return root
 
 
@@ -374,12 +376,37 @@ def test_links_inside_the_tree_are_sent_as_their_files(in_process, tmp_path, tre
             "..",
             "fern/pages/back links to a directory that holds it.",
         ),
+        (
+            "fern/pages/meta",
+            "../../.git",
+            "fern/pages/meta links into .git or node_modules.",
+        ),
+        (
+            "fern/config.md",
+            "../.git/config",
+            "fern/config.md links into .git or node_modules.",
+        ),
+        (
+            "fern/pkg.js",
+            "node_modules/pkg/index.js",
+            "fern/pkg.js links into .git or node_modules.",
+        ),
+        (
+            "fern/vendor",
+            "node_modules/pkg",
+            "fern/vendor links into .git or node_modules.",
+        ),
+        (
+            "fern/cli",
+            "../node_modules/.bin",
+            "fern/cli links into .git or node_modules.",
+        ),
     ],
 )
 def test_unsafe_links_fail_before_any_request(
     stub, tmp_path, tree, name, target, error
 ):
-    """Refuse a link that leaves the root, dangles or loops, before any request."""
+    """Refuse a link that leaves the root, enters .git or node_modules, dangles or loops."""
     outside = tmp_path / "outside.md"
     outside.write_text("secret\n")
     (tree / name).symlink_to(target.format(outside=outside))
@@ -791,6 +818,19 @@ def test_library_member_cannot_write_through_an_outside_link(tmp_path, tree):
         "The library result path fern/generated/api.mdx resolves outside directory."
     )
     assert list(outside.iterdir()) == []
+
+
+def test_library_member_cannot_write_through_a_link_into_git(tmp_path, tree):
+    """Refuse a member whose path resolves into .git through an existing link."""
+    (tree / "fern/meta").symlink_to("../.git")
+    data = tar_gz(("fern/meta/hooks/post-checkout", b"#!/bin/sh\n"))
+    with pytest.raises(CLIENT.ActionError) as failure:
+        CLIENT.unpack(data, str(tree))
+    assert str(failure.value) == (
+        "The library result path fern/meta/hooks/post-checkout resolves into .git or "
+        "node_modules."
+    )
+    assert not (tree / ".git/hooks").exists()
 
 
 def test_unpacks_directories_and_links_inside_the_root(tmp_path, tree):
